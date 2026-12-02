@@ -137,6 +137,19 @@ def test_kid_absences_skip_cancelled_and_garbage():
     ]
 
 
+def test_fully_cancelled_day_means_class_outing():
+    # Damian 2.12.2026: wszystkie lekcje ODWOL, a dziecka nie ma w domu
+    lessons = [{"d": "2026-12-02", "g": g, "st": "ODWOL"}
+               for g in ("08:00-08:45", "08:50-09:35", "11:25-12:10")]
+    assert kid_absences(lessons, 30) == [(dt(2, "07:30"), dt(2, "12:40"))]
+    assert kid_absences(lessons, 30, cancelled_day_away=False) == []
+    # częściowo odwołane: liczą się tylko lekcje, które się odbyły
+    mixed = lessons + [{"d": "2026-12-02", "g": "09:45-10:30", "st": ""}]
+    assert kid_absences(mixed, 30) == [(dt(2, "09:15"), dt(2, "11:00"))]
+    adrian = [{"d": "2026-12-02", "g": "08:00-15:10", "st": ""}]
+    assert room_absences([adrian, lessons], 30) == [(dt(2, "07:30"), dt(2, "12:40"))]
+
+
 def test_room_empty_only_when_all_kids_away():
     # 1.12: Adrian 07:30-13:45, Damian 10:55-15:40 -> pusty 10:55-13:45
     assert room_absences([ADRIAN, DAMIAN], 30) == [(dt(1, "10:55"), dt(1, "13:45"))]

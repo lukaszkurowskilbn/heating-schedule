@@ -94,7 +94,7 @@ def _kids(cfg: dict[str, Any], zone_id: str, day: date, ctx: Context) -> list[Se
     rule = cfg["rules"]["kids"]
     if not rule["enabled"] or rule["zone"] != zone_id:
         return []
-    away = room_absences(ctx.kids_lessons, rule["commute_min"])
+    away = room_absences(ctx.kids_lessons, rule["commute_min"], rule["cancelled_day_away"])
     c_start, c_end = parse_hhmm(rule["comfort_start"]), parse_hhmm(rule["comfort_end"])
     parts: list[tuple[Interval, bool]] = [
         ((_at(day, 0), _at(day, c_start)), False),

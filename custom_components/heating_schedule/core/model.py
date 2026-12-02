@@ -190,6 +190,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
                     "sensor.vultron_plan_damian_kurowski_next"]},
             ],
             "commute_min": 30,
+            "cancelled_day_away": True,
             "comfort_start": "06:00",
             "comfort_end": "23:00",
             "t_min": 21.0,
@@ -340,6 +341,7 @@ def normalize_config(raw: Any) -> dict[str, Any]:
 
     kids = rules["kids"]
     kids["enabled"] = bool(kids["enabled"])
+    kids["cancelled_day_away"] = bool(kids["cancelled_day_away"])
     kids["commute_min"] = int(_num(kids["commute_min"], "dzieci.dojazd", 0, 240))
     if parse_hhmm(kids["comfort_start"]) >= parse_hhmm(kids["comfort_end"]):
         raise ValueError("dzieci: początek komfortu musi być przed końcem")

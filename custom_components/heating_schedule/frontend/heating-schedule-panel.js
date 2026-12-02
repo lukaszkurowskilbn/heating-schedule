@@ -50,7 +50,7 @@ button.b:disabled{opacity:.5;cursor:default}
 .scroll{overflow-x:auto}.grid{min-width:760px}
 .axis,.dayrow{display:grid;grid-template-columns:86px 1fr;align-items:center}
 .axis .hours{position:relative;height:16px;font-size:10px;opacity:.7}
-.axis .hours span{position:absolute;transform:translateX(-50%)}
+.axis .hours span{position:absolute;transform:translateX(-50%)}.axis .hours span:last-child{transform:translateX(-100%)}
 .dayrow{margin-bottom:3px}.dayrow .lbl{font-size:12px}.dayrow.today .lbl{font-weight:700;color:var(--primary-color)}
 .track{position:relative;height:30px;border-radius:4px;cursor:copy;background:
  repeating-linear-gradient(90deg,var(--divider-color,#ddd) 0 1px,transparent 1px calc(100%/24)),var(--secondary-background-color,#f3f3f3)}
@@ -449,6 +449,7 @@ class HeatingSchedulePanel extends HTMLElement {
       ${this._in("Włączone", "rules.kids.enabled", "bool")}
       ${this._zoneSelect("Strefa", "rules.kids.zone")}
       ${this._in("Dojazd do/ze szkoły (min)", "rules.kids.commute_min", "num")}
+      ${this._in("Dzień z wszystkimi lekcjami odwołanymi = poza domem (wyjście klasy)", "rules.kids.cancelled_day_away", "bool")}
       ${this._in("Komfort od", "rules.kids.comfort_start", "time")}${this._in("Komfort do", "rules.kids.comfort_end", "time")}
       ${this._in("Komfort: grzej poniżej °C", "rules.kids.t_min", "num")}${this._in("Komfort: grzej do °C", "rules.kids.t_max", "num")}
       ${this._in("Noc: grzej poniżej °C", "rules.kids.night_min", "num")}${this._in("Noc: grzej do °C", "rules.kids.night_max", "num")}
