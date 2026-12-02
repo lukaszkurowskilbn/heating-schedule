@@ -10,14 +10,17 @@ from typing import Any
 
 from homeassistant.components import persistent_notification
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import Event, HomeAssistant, State, callback
+from homeassistant.core import CoreState, Event, HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    BOOT_GRACE_SECONDS,
     CALENDAR_REFRESH_SECONDS,
+    CALENDAR_RETRY_SECONDS,
     COMMAND_SETTLE_SECONDS,
     DOMAIN,
     MANUAL_GUARD_SECONDS,
@@ -109,6 +112,8 @@ class HeatingEngine:
         self._again = False
         self._notified: set[str] = set()
         self.last_tick: datetime | None = None
+        # po starcie HA encje z chmury (Tuya, kalendarz) pojawiają się z opóźnieniem
+        self._grace_until: datetime | None = None
 
     # ------------------------------------------------------------------ lifecycle
     async def async_start(self) -> None:
@@ -126,6 +131,14 @@ class HeatingEngine:
         self._subscribe_states()
         self._unsubs.append(async_track_time_interval(
             self.hass, self._handle_interval, timedelta(seconds=TICK_SECONDS)))
+        if self.hass.state is not CoreState.running:
+            self._grace_until = self._now() + timedelta(seconds=BOOT_GRACE_SECONDS)
+        self._unsubs.append(async_at_started(self.hass, self._handle_started))
+
+    async def _handle_started(self, _hass: HomeAssistant) -> None:
+        """Pierwsze przeliczenie dopiero, gdy HA załadował pozostałe integracje."""
+        if self._grace_until is not None:
+            self._grace_until = self._now() + timedelta(seconds=BOOT_GRACE_SECONDS)
         await self._refresh_calendar()
         await self.async_tick()
 
@@ -367,6 +380,8 @@ class HeatingEngine:
 
     @callback
     def async_request_tick(self) -> None:
+        if self.hass.state is not CoreState.running:
+            return
         if self._lock.locked():
             self._again = True
             return
@@ -390,7 +405,10 @@ class HeatingEngine:
             events = (response or {}).get(calendar, {}).get("events", [])
         except Exception as err:  # noqa: BLE001 - kalendarz w chmurze, każdy błąd = zostaw stare dane
             _LOGGER.warning("Nie udało się pobrać kalendarza %s: %s", calendar, err)
+            first_failure = self._calendar_ok is not False
             self._calendar_ok = False
+            if first_failure and self._grace_until is not None and self._now() < self._grace_until:
+                return  # tuż po starcie HA kalendarz bywa jeszcze niezaładowany: ponowimy za minutę
             self._notify("calendar", "kalendarz zmian",
                          f"Nie mogę pobrać wpisów z `{calendar}`. Używam ostatnich znanych zmian.")
             return
@@ -414,7 +432,8 @@ class HeatingEngine:
 
     async def _tick(self) -> None:
         now = self._now()
-        if self._calendar_at is None or (now - self._calendar_at).total_seconds() >= CALENDAR_REFRESH_SECONDS:
+        refresh = CALENDAR_RETRY_SECONDS if self._calendar_ok is False else CALENDAR_REFRESH_SECONDS
+        if self._calendar_at is None or (now - self._calendar_at).total_seconds() >= refresh:
             await self._refresh_calendar()
         ctx = self._context()
         for zone_id, zone in self.config["zones"].items():
@@ -483,6 +502,14 @@ class HeatingEngine:
             return
 
         target, reason = self._target(zone_id, zone, runtime, now, ctx)
+
+        if temp is None and self._grace_until is not None and now < self._grace_until:
+            # świeży start HA: termometr jeszcze się nie zgłosił, nie ruszamy głowic
+            runtime.status = {"enabled": True, "temp": None, "sensor": None,
+                              "mode": runtime.mode or MODE_OFF,
+                              "reason": "Start Home Assistant: czekam na termometr",
+                              "target": None, "trvs": {}, "ac": None, "manual": None}
+            return
 
         # --- decyzja regulatora ---
         block_start = False

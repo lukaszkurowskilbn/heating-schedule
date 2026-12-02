@@ -221,3 +221,45 @@ async def test_zielony_uses_moved_thermometer(hass, env):
     assert sent(env, "set_hvac_mode", "climate.aux_cloud_1cd1d72b6079_ac")[0]["hvac_mode"] == "heat"
     assert engine.status()["zones"]["salon_kuchnia"]["sensor"] == "sensor.salon_temperatura"
     await engine.async_stop()
+
+
+async def test_calendar_failure_is_retried_after_a_minute(hass, env):
+    from homeassistant.exceptions import ServiceNotFound
+    real = hass.services.async_call
+    state = {"fail": True}
+
+    async def flaky(domain, service, *args, **kwargs):
+        if (domain, service) == ("calendar", "get_events") and state["fail"]:
+            raise ServiceNotFound(domain, service)
+        return await real(domain, service, *args, **kwargs)
+
+    with patch.object(type(hass.services), "async_call", side_effect=flaky):
+        engine = await start(hass, local(1, 3, 5))
+        assert engine.status()["calendar_ok"] is False
+        assert engine.status()["zones"]["sypialnia"]["mode"] == "off"      # bez zmian nie ma dogrzewania
+        state["fail"] = False
+        with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(1, 3, 6)):
+            await engine.async_tick()
+        assert engine.status()["calendar_ok"] is True
+        assert engine.status()["zones"]["sypialnia"]["target"]["source"] == "preheat"
+    await engine.async_stop()
+
+
+async def test_boot_grace_does_not_touch_trvs_without_thermometer(hass, env):
+    from homeassistant.core import CoreState
+    hass.states.async_set("sensor.termometr_niebieski_temperatura", "unavailable")
+    hass.set_state(CoreState.starting)
+    engine = await start(hass, local(3, 10))
+    assert engine.last_tick is None                                       # czeka na start HA
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 10, 1)):
+        hass.set_state(CoreState.running)
+        await engine._handle_started(hass)
+        syp = engine.status()["zones"]["sypialnia"]
+        assert "czekam na termometr" in syp["reason"]
+        assert not sent(env, "set_temperature", "climate.niebieski")
+        assert "sensor_sypialnia" not in engine._notified
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 10, 5)):
+        await engine.async_tick()                                         # po okresie ochronnym: tryb awaryjny
+        assert engine.status()["zones"]["sypialnia"]["mode"] == "self"
+        assert "sensor_sypialnia" in engine._notified
+    await engine.async_stop()
