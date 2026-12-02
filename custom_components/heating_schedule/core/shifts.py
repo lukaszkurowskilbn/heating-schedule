@@ -58,8 +58,8 @@ def parse_shifts(
 ) -> list[Shift]:
     """Wpisy kalendarza -> lista zmian w czasie lokalnym (naiwnym).
 
-    Wpis całodniowy dostaje domyślne godziny dla swojego typu;
-    wpis z godzinami jest brany dosłownie.
+    Wpis całodniowy dostaje domyślne godziny dla swojego typu, tak samo wpis
+    z godzinami krótszy niż `short_entry_hours`. Dłuższy wpis jest brany dosłownie.
     """
     shifts: list[Shift] = []
     for event in events:
@@ -79,7 +79,12 @@ def parse_shifts(
                         break
             else:
                 start, end = _local(start_raw, tz), _local(end_raw, tz)
-                if end > start:
+                if end <= start:
+                    continue
+                if (end - start) < timedelta(hours=rules.get("short_entry_hours", 0)):
+                    # wpis "na szybko" z domyślną długością: liczy się dzień, nie godziny
+                    shifts.append(Shift(kind, *_default_times(kind, start.date(), rules)))
+                else:
                     shifts.append(Shift(kind, start, end))
         except ValueError:
             continue

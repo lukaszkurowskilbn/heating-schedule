@@ -90,6 +90,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
                  "end": "17:00", "t_min": 21.7, "t_max": 22.2},
                 {"id": "syp-wieczor", "days": [0, 1, 2, 3, 4, 5, 6], "start": "20:00",
                  "end": "23:00", "t_min": 21.0, "t_max": 22.0},
+                {"id": "syp-weekend-rano", "days": [5, 6], "start": "08:00",
+                 "end": "10:00", "t_min": 20.7, "t_max": 21.2},
             ],
         },
         "salon_kuchnia": {
@@ -160,6 +162,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "night_start": "18:00",
             "night_end": "06:00",
             "commute_min": 40,
+            "short_entry_hours": 4,
         },
         "preheat": {
             "enabled": True,
@@ -324,6 +327,7 @@ def normalize_config(raw: Any) -> dict[str, Any]:
     for key in ("keywords_day", "keywords_short", "keywords_night"):
         sh[key] = [k.casefold() for k in _str_list(sh[key], f"zmiany.{key}")]
     sh["commute_min"] = int(_num(sh["commute_min"], "zmiany.dojazd", 0, 240))
+    sh["short_entry_hours"] = _num(sh["short_entry_hours"], "zmiany.krótki wpis", 0, 12)
 
     pre = rules["preheat"]
     pre["enabled"] = bool(pre["enabled"])

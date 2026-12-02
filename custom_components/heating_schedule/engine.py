@@ -503,11 +503,15 @@ class HeatingEngine:
 
         target, reason = self._target(zone_id, zone, runtime, now, ctx)
 
-        if temp is None and self._grace_until is not None and now < self._grace_until:
-            # świeży start HA: termometr jeszcze się nie zgłosił, nie ruszamy głowic
-            runtime.status = {"enabled": True, "temp": None, "sensor": None,
+        kids_rule = self.config["rules"]["kids"]
+        plan_missing = (kids_rule["enabled"] and kids_rule["zone"] == zone_id
+                        and any(lessons is None for lessons in ctx.kids_lessons))
+        if (temp is None or plan_missing) and self._grace_until is not None and now < self._grace_until:
+            # świeży start HA: termometr / plan lekcji jeszcze się nie zgłosił, nie ruszamy głowic
+            waiting = "termometr" if temp is None else "plan lekcji"
+            runtime.status = {"enabled": True, "temp": temp, "sensor": sensor_used,
                               "mode": runtime.mode or MODE_OFF,
-                              "reason": "Start Home Assistant: czekam na termometr",
+                              "reason": f"Start Home Assistant: czekam na {waiting}",
                               "target": None, "trvs": {}, "ac": None, "manual": None}
             return
 

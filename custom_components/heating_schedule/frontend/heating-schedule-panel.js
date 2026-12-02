@@ -423,13 +423,14 @@ class HeatingSchedulePanel extends HTMLElement {
     <div class="card"><h2>Zmiany Magdy (kalendarz)</h2><div class="form">
       ${this._one("Kalendarz", "rules.shifts.calendar", (s) => s.entity_id.startsWith("calendar."))}
       ${this._in("Dojazd w jedną stronę (min)", "rules.shifts.commute_min", "num")}
+      ${this._in("Wpis krótszy niż (h) = cała zmiana", "rules.shifts.short_entry_hours", "num")}
       ${this._in("Słowa: zmiana dzienna", "rules.shifts.keywords_day", "csv")}
       ${this._in("Słowa: zmiana krótka", "rules.shifts.keywords_short", "csv")}
       ${this._in("Słowa: zmiana nocna", "rules.shifts.keywords_night", "csv")}
       ${this._in("Dzień: od", "rules.shifts.day_start", "time")}${this._in("Dzień: do", "rules.shifts.day_end", "time")}
       ${this._in("Krótki: od", "rules.shifts.short_start", "time")}${this._in("Krótki: do", "rules.shifts.short_end", "time")}
       ${this._in("Noc: od", "rules.shifts.night_start", "time")}${this._in("Noc: do", "rules.shifts.night_end", "time")}
-      <p class="hint wide">Godziny domyślne dotyczą wpisów całodniowych. Wpis z godzinami w kalendarzu jest brany dosłownie.</p>
+      <p class="hint wide">Godziny domyślne dotyczą wpisów całodniowych i krótszych niż próg powyżej. Dłuższy wpis z godzinami jest brany dosłownie.</p>
     </div></div>
     <div class="card"><h2>Dogrzewanie przed zmianą dzienną / krótką</h2><div class="form">
       ${this._in("Włączone", "rules.preheat.enabled", "bool")}

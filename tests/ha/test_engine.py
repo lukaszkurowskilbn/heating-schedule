@@ -263,3 +263,23 @@ async def test_boot_grace_does_not_touch_trvs_without_thermometer(hass, env):
         assert engine.status()["zones"]["sypialnia"]["mode"] == "self"
         assert "sensor_sypialnia" in engine._notified
     await engine.async_stop()
+
+
+async def test_boot_grace_waits_for_school_plan(hass, env):
+    from homeassistant.core import CoreState
+    hass.states.async_set("sensor.salon_express_temperatura", "18.8")
+    hass.set_state(CoreState.starting)
+    engine = await start(hass, local(3, 10))          # czw 10:00, sensory Vultron jeszcze nie istnieją
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 10, 1)):
+        hass.set_state(CoreState.running)
+        await engine._handle_started(hass)
+        assert "czekam na plan lekcji" in engine.status()["zones"]["zielony"]["reason"]
+        assert not sent(env, "set_temperature", "climate.chlopcy_grzejniki")
+        assert not sent(env, "set_hvac_mode", "climate.aux_cloud_1cd1d72b6079_ac")
+        lessons = {"lekcje": [{"d": "2026-12-03", "g": "08:00-14:20", "st": ""}]}
+        for kid in ("adrian", "damian"):
+            for week in ("curr", "next"):
+                hass.states.async_set(f"sensor.vultron_plan_{kid}_kurowski_{week}", "5", lessons)
+        await hass.async_block_till_done()
+        assert engine.status()["zones"]["zielony"]["reason"] == "Poza harmonogramem"
+    await engine.async_stop()

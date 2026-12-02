@@ -70,7 +70,7 @@ def test_normalize_assigns_unique_block_ids():
     blocks.append({"days": [0], "start": "10:00", "end": "11:00", "t_min": 20, "t_max": 21})
     blocks.append({"id": "syp-dzien", "days": [0], "start": "12:00", "end": "13:00", "t_min": 20, "t_max": 21})
     ids = [b["id"] for b in normalize_config(cfg)["zones"]["sypialnia"]["blocks"]]
-    assert len(ids) == len(set(ids)) == 4
+    assert len(ids) == len(set(ids)) == 5
 
 
 # ---------- zmiany ----------
@@ -91,6 +91,20 @@ def test_parse_shifts_allday_and_timed():
     night = by_start[dt(2, "18:00")]
     assert night.kind == "night" and night.end == dt(3, "06:00")
     assert by_start[dt(9, "06:00")].end == dt(9, "14:30")
+
+
+def test_short_timed_entry_means_whole_shift():
+    # 3.12.2026: "Praca dzień" wpisana jako 09:00-10:00 (domyślna godzina w kalendarzu)
+    ev = [{"start": "2026-12-03T09:00:00+01:00", "end": "2026-12-03T10:00:00+01:00", "summary": "Praca dzień"},
+          {"start": "2026-12-04T19:00:00+01:00", "end": "2026-12-04T19:30:00+01:00", "summary": "praca noc"}]
+    out = parse_shifts(ev, RULES, TZ)
+    assert [(s.kind, s.start, s.end) for s in out] == [
+        ("day", dt(3, "06:00"), dt(3, "18:00")), ("night", dt(4, "18:00"), dt(5, "06:00"))]
+    ctx = Context(shifts=out, kids_lessons=[])
+    assert spans(CFG, "salon_kuchnia", 3, ctx) == [
+        ("03 03:00", "03 06:30", 21.0, "preheat"), ("03 16:00", "03 22:00", 22.2, "base")]
+    literal = parse_shifts(ev, {**RULES, "short_entry_hours": 0}, TZ)
+    assert literal[0].start == dt(3, "09:00")
 
 
 def test_parse_shifts_multiday_allday():
@@ -183,6 +197,7 @@ def test_preheat_also_short_shift_and_weekend_and_other_zones():
     # sob 5.12 "Praca dzień": sypialnia w weekend = preheat + wieczór
     assert spans(CFG, "sypialnia", 5, CTX) == [
         ("05 03:00", "05 06:30", 21.0, "preheat"),
+        ("05 08:00", "05 10:00", 21.2, "base"),
         ("05 20:00", "05 23:00", 22.0, "base"),
     ]
     assert spans(CFG, "zielony", 5, Context(shifts=SHIFTS, kids_lessons=[]))[0][3] != "preheat"
