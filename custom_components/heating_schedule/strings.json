@@ -1,0 +1,25 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Harmonogram ogrzewania",
+        "description": "Integracja startuje w trybie testowym (nie steruje głowicami). Konfiguracja jest w panelu „Ogrzewanie” w menu bocznym."
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Integracja jest już skonfigurowana."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "zone": {
+        "state": {
+          "heat": "Grzeje",
+          "idle": "Trzyma (zamknięta)",
+          "self": "Głowica reguluje sama",
+          "off": "Wyłączone"
+        }
+      }
+    }
+  }
+}

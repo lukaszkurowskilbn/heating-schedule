@@ -1,0 +1,223 @@
+"""Testy silnika na prawdziwym rdzeniu Home Assistant (bez sieci)."""
+from datetime import datetime
+from unittest.mock import patch
+
+import pytest
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_mock_service
+
+from custom_components.heating_schedule.const import DOMAIN
+from custom_components.heating_schedule.core.model import default_config
+from custom_components.heating_schedule.engine import HeatingEngine
+
+TRV_ATTRS = {"temperature": 16.0, "preset_modes": ["auto", "manual"], "preset_mode": "auto",
+             "hvac_modes": ["off", "heat"]}
+EVENTS = [{"start": "2026-12-01", "end": "2026-12-02", "summary": "Praca dzień"}]
+
+
+def local(day, hour, minute=0):
+    return datetime(2026, 12, day, hour, minute, tzinfo=dt_util.get_default_time_zone())
+
+
+@pytest.fixture
+async def env(hass: HomeAssistant):
+    await hass.config.async_set_time_zone("Europe/Warsaw")
+    for trv in ("niebieski", "salon", "kuchnia", "lazienka", "chlopcy_grzejniki"):
+        hass.states.async_set(f"climate.{trv}", "off", TRV_ATTRS)
+    hass.states.async_set("sensor.termometr_niebieski_temperatura", "20.0")
+    hass.states.async_set("sensor.salon_temperatura", "18.1")
+    hass.states.async_set("sensor.lazienka_temperatura", "17.6")
+    hass.states.async_set("sensor.chlopcy_termometr_temperatura", "unavailable")
+    hass.states.async_set("climate.aux_cloud_1cd1d72b3929_ac", "off", {"temperature": 23})
+    hass.states.async_set("climate.aux_cloud_1cd1d72b6079_ac", "off", {"temperature": 25})
+    hass.states.async_set("climate.lukasz_salon", "off", {"temperature": 21})
+    hass.states.async_set("switch.salon_switch_1", "off")
+
+    calls = {name: async_mock_service(hass, "climate", name)
+             for name in ("set_hvac_mode", "set_temperature", "set_preset_mode")}
+
+    async def get_events(call: ServiceCall):
+        return {call.data["entity_id"]: {"events": EVENTS}}
+
+    hass.services.async_register("calendar", "get_events", get_events,
+                                 supports_response=SupportsResponse.ONLY)
+    return calls
+
+
+async def start(hass, when, dry=False, mutate=None):
+    cfg = default_config()
+    cfg["dry_run"] = dry
+    if mutate:
+        mutate(cfg)
+    with patch("homeassistant.helpers.storage.Store.async_load", return_value=cfg), \
+         patch("custom_components.heating_schedule.engine.dt_util.now", return_value=when):
+        engine = HeatingEngine(hass)
+        await engine.async_start()
+        await hass.async_block_till_done()
+    return engine
+
+
+def sent(calls, service, entity):
+    return [c.data for c in calls[service] if c.data["entity_id"] == entity]
+
+
+async def test_dry_run_sends_nothing(hass, env):
+    engine = await start(hass, local(3, 10), dry=True)
+    status = engine.status()
+    assert status["dry_run"] is True and status["calendar_ok"] is True
+    syp = status["zones"]["sypialnia"]
+    assert syp["mode"] == "heat" and syp["target"]["t_max"] == 22.2 and syp["temp"] == 20.0
+    assert syp["trvs"]["climate.niebieski"]["dry"] is True
+    assert syp["ac"]["dry"] is True            # 20.0 <= 22.2 - 2.0 -> dogrzewanie (symulowane)
+    assert all(not c for c in env.values())
+    await engine.async_stop()
+
+
+async def test_live_heats_trv_and_ac(hass, env):
+    engine = await start(hass, local(3, 10))
+    assert sent(env, "set_hvac_mode", "climate.niebieski") == [
+        {"entity_id": "climate.niebieski", "hvac_mode": "heat"}]
+    assert sent(env, "set_preset_mode", "climate.niebieski")[0]["preset_mode"] == "manual"
+    assert sent(env, "set_temperature", "climate.niebieski")[0]["temperature"] == 35.0
+    assert sent(env, "set_hvac_mode", "climate.aux_cloud_1cd1d72b3929_ac")[0]["hvac_mode"] == "heat"
+    assert sent(env, "set_temperature", "climate.aux_cloud_1cd1d72b3929_ac")[0]["temperature"] == 26
+    # łazienka o 10:00 poza harmonogramem i już off -> żadnej komendy
+    assert not sent(env, "set_hvac_mode", "climate.lazienka")
+    # salon czw 3.12: Magda w domu (brak zmiany) -> grzeje oba grzejniki
+    for trv in ("climate.salon", "climate.kuchnia"):
+        assert sent(env, "set_temperature", trv)[0]["temperature"] == 35.0
+    await engine.async_stop()
+
+
+async def test_ac_not_taken_over_when_already_running(hass, env):
+    hass.states.async_set("climate.aux_cloud_1cd1d72b3929_ac", "heat", {"temperature": 23})
+    engine = await start(hass, local(3, 10))
+    assert not sent(env, "set_hvac_mode", "climate.aux_cloud_1cd1d72b3929_ac")
+    assert engine.status()["zones"]["sypialnia"]["ac"] is None
+    await engine.async_stop()
+
+
+async def test_missing_sensor_falls_back_to_trv_self_regulation(hass, env):
+    hass.states.async_set("sensor.salon_express_temperatura", "unavailable")
+    engine = await start(hass, local(3, 18))   # chłopcy w domu, termometr unavailable
+    zielony = engine.status()["zones"]["zielony"]
+    assert zielony["mode"] == "self" and zielony["temp"] is None
+    assert sent(env, "set_temperature", "climate.chlopcy_grzejniki")[0]["temperature"] == 22.0
+    assert not sent(env, "set_hvac_mode", "climate.aux_cloud_1cd1d72b6079_ac")
+    await engine.async_stop()
+
+
+async def test_preheat_at_3am_on_day_shift(hass, env):
+    engine = await start(hass, local(1, 3, 5))
+    zones = engine.status()["zones"]
+    for zone in ("sypialnia", "salon_kuchnia", "lazienka"):
+        assert zones[zone]["target"]["source"] == "preheat", zone
+        assert zones[zone]["mode"] == "heat"
+    assert zones["zielony"]["target"]["source"] == "kids_night"
+    await engine.async_stop()
+
+
+async def test_hysteresis_stops_at_max_and_ac_stops_at_min(hass, env):
+    engine = await start(hass, local(3, 10))
+    hass.states.async_set("climate.niebieski", "heat", {**TRV_ATTRS, "temperature": 35.0, "preset_mode": "manual"})
+    hass.states.async_set("climate.aux_cloud_1cd1d72b3929_ac", "heat", {"temperature": 26})
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 10, 20)):
+        hass.states.async_set("sensor.termometr_niebieski_temperatura", "21.8")
+        await hass.async_block_till_done()
+        assert engine.status()["zones"]["sypialnia"]["ac"] is None
+        assert sent(env, "set_hvac_mode", "climate.aux_cloud_1cd1d72b3929_ac")[-1]["hvac_mode"] == "off"
+        assert engine.status()["zones"]["sypialnia"]["mode"] == "heat"
+        hass.states.async_set("sensor.termometr_niebieski_temperatura", "22.3")
+        await hass.async_block_till_done()
+    assert engine.status()["zones"]["sypialnia"]["mode"] == "idle"
+    assert sent(env, "set_hvac_mode", "climate.niebieski")[-1]["hvac_mode"] == "off"
+    await engine.async_stop()
+
+
+async def test_manual_on_detected_outside_schedule(hass, env):
+    engine = await start(hass, local(1, 12))   # wt, Praca dzień: salon dopiero od 16
+    assert engine.status()["zones"]["salon_kuchnia"]["mode"] == "off"
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(1, 12, 30)):
+        hass.states.async_set("climate.salon", "heat", {**TRV_ATTRS, "temperature": 24.0})
+        await hass.async_block_till_done()
+        zone = engine.status()["zones"]["salon_kuchnia"]
+    assert zone["manual"] == {"kind": "heat", "until": "2026-12-01T16:00"}
+    assert zone["target"]["source"] == "manual" and zone["mode"] == "heat"
+    assert sent(env, "set_temperature", "climate.kuchnia")[-1]["temperature"] == 35.0
+    await engine.async_stop()
+
+
+async def test_light_extends_salon_past_22(hass, env):
+    hass.states.async_set("sensor.salon_temperatura", "21.0")
+    engine = await start(hass, local(3, 21, 59))
+    assert engine.status()["zones"]["salon_kuchnia"]["target"]["source"] in ("base", "presence")
+    hass.states.async_set("switch.salon_switch_1", "on")
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 22, 1)):
+        await engine.async_tick()
+        zone = engine.status()["zones"]["salon_kuchnia"]
+        assert zone["target"]["source"] == "light" and zone["target"]["until"] == "2026-12-04T02:00"
+        hass.states.async_set("switch.salon_switch_1", "off")
+        await hass.async_block_till_done()
+        assert engine.status()["zones"]["salon_kuchnia"]["mode"] == "off"
+    await engine.async_stop()
+
+
+async def test_retry_then_notify_when_trv_ignores_command(hass, env):
+    engine = await start(hass, local(3, 17, 30))
+    n0 = len(sent(env, "set_temperature", "climate.lazienka"))
+    assert n0 == 1
+    for minute in range(31, 37):
+        with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 17, minute)):
+            await engine.async_tick()
+    assert len(sent(env, "set_temperature", "climate.lazienka")) == 4      # 1 + 3 ponowienia, potem backoff
+    assert "trv_climate.lazienka" in engine._notified
+    await engine.async_stop()
+
+
+async def test_setup_entry_ws_and_sensors(hass, env, hass_ws_client):
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 10)):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        client = await hass_ws_client(hass)
+        await client.send_json({"id": 1, "type": "heating_schedule/get"})
+        msg = await client.receive_json()
+        assert msg["success"], msg
+        assert msg["result"]["config"]["dry_run"] is True
+        assert len(msg["result"]["timeline"]["zones"]["lazienka"]) == 7
+        assert hass.states.get("sensor.harmonogram_ogrzewania_lazienka").state == "off"
+
+        cfg = msg["result"]["config"]
+        cfg["zones"]["lazienka"]["blocks"][0]["t_min"] = 30
+        await client.send_json({"id": 2, "type": "heating_schedule/set_config", "config": cfg})
+        msg = await client.receive_json()
+        assert not msg["success"] and "t_min" in msg["error"]["message"]
+
+        cfg["zones"]["lazienka"]["blocks"][0].update(t_min=20.0, t_max=21.0, start="09:00")
+        cfg["zones"]["lazienka"]["sensors"] = ["sensor.salon_temperatura"]
+        await client.send_json({"id": 3, "type": "heating_schedule/set_config", "config": cfg})
+        msg = await client.receive_json()
+        assert msg["success"], msg
+        laz = msg["result"]["status"]["zones"]["lazienka"]
+        assert laz["sensor"] == "sensor.salon_temperatura" and laz["target"]["t_max"] == 21.0
+
+        await client.send_json({"id": 4, "type": "heating_schedule/override", "zone": "lazienka", "kind": "off"})
+        msg = await client.receive_json()
+        assert msg["result"]["status"]["zones"]["lazienka"]["manual"]["kind"] == "off"
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_zielony_uses_moved_thermometer(hass, env):
+    hass.states.async_set("sensor.salon_express_temperatura", "18.3")
+    engine = await start(hass, local(3, 18))
+    zielony = engine.status()["zones"]["zielony"]
+    assert zielony["sensor"] == "sensor.salon_express_temperatura" and zielony["mode"] == "heat"
+    assert zielony["target"]["t_min"] == 21.0 and zielony["target"]["t_max"] == 21.5
+    assert sent(env, "set_temperature", "climate.chlopcy_grzejniki")[0]["temperature"] == 35.0
+    # 18.3 <= 21.5 - 2.0 -> klimatyzator dogrzewa
+    assert sent(env, "set_hvac_mode", "climate.aux_cloud_1cd1d72b6079_ac")[0]["hvac_mode"] == "heat"
+    assert engine.status()["zones"]["salon_kuchnia"]["sensor"] == "sensor.salon_temperatura"
+    await engine.async_stop()
