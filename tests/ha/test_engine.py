@@ -283,3 +283,46 @@ async def test_boot_grace_waits_for_school_plan(hass, env):
         await hass.async_block_till_done()
         assert engine.status()["zones"]["zielony"]["reason"] == "Poza harmonogramem"
     await engine.async_stop()
+
+
+def _presence_block(cfg):
+    cfg["zones"]["sypialnia"]["blocks"][0]["presence"] = ["device_tracker.kiui_moto"]
+
+
+async def test_block_paused_when_phone_away_after_delay(hass, env):
+    hass.states.async_set("device_tracker.kiui_moto", "not_home")
+    engine = await start(hass, local(3, 10), mutate=_presence_block)
+    assert engine.status()["zones"]["sypialnia"]["mode"] == "heat"        # zwłoka 10 min: jeszcze grzeje
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 10, 11)):
+        await engine.async_tick()
+        syp = engine.status()["zones"]["sypialnia"]
+        assert syp["mode"] == "off" and "nikogo nie ma" in syp["reason"]
+        hass.states.async_set("device_tracker.kiui_moto", "home")
+        await hass.async_block_till_done()
+        assert engine.status()["zones"]["sypialnia"]["mode"] == "heat"    # powrót: od razu grzeje
+        # wieczorny blok bez warunku działa niezależnie od telefonu
+    hass.states.async_set("device_tracker.kiui_moto", "not_home")
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 21)):
+        await engine.async_tick()
+        assert engine.status()["zones"]["sypialnia"]["target"]["t_max"] == 22.0
+    await engine.async_stop()
+
+
+async def test_presence_unknown_tracker_keeps_heating(hass, env):
+    hass.states.async_set("device_tracker.kiui_moto", "unknown")
+    engine = await start(hass, local(3, 10), mutate=_presence_block)
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 11)):
+        await engine.async_tick()
+        assert engine.status()["zones"]["sypialnia"]["mode"] == "heat"
+    await engine.async_stop()
+
+
+async def test_going_live_drops_simulated_ac_and_starts_real_one(hass, env):
+    engine = await start(hass, local(3, 10), dry=True)
+    assert engine.status()["zones"]["sypialnia"]["ac"]["dry"] is True
+    cfg = dict(engine.config, dry_run=False)
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 10, 5)):
+        await engine.async_set_config(cfg)
+    assert engine.status()["zones"]["sypialnia"]["ac"]["dry"] is False
+    assert sent(env, "set_hvac_mode", "climate.aux_cloud_1cd1d72b3929_ac")[0]["hvac_mode"] == "heat"
+    await engine.async_stop()

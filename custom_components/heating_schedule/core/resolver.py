@@ -60,6 +60,7 @@ def _base(zone: dict[str, Any], day: date) -> list[Segment]:
             out.append(Segment(
                 _at(day, s_min), _at(day, e_min), block["t_min"], block["t_max"],
                 SRC_BASE, "Harmonogram", PRIO_BASE, block["id"],
+                tuple(block.get("presence") or ()),
             ))
     return out
 

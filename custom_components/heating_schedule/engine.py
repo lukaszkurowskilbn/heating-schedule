@@ -114,6 +114,7 @@ class HeatingEngine:
         self.last_tick: datetime | None = None
         # po starcie HA encje z chmury (Tuya, kalendarz) pojawiają się z opóźnieniem
         self._grace_until: datetime | None = None
+        self._away_since: dict[tuple[str, ...], datetime] = {}
 
     # ------------------------------------------------------------------ lifecycle
     async def async_start(self) -> None:
@@ -180,6 +181,7 @@ class HeatingEngine:
     async def async_set_config(self, raw: dict[str, Any]) -> dict[str, Any]:
         """Waliduje, zapisuje i od razu stosuje nową konfigurację."""
         new = normalize_config(raw)
+        going_live = self.config["dry_run"] and not new["dry_run"]
         calendar_changed = new["rules"]["shifts"] != self.config["rules"]["shifts"]
         zones_changed = list(new["zones"]) != list(self.config["zones"])
         self.config = new
@@ -187,6 +189,13 @@ class HeatingEngine:
         for zone_id in list(self._zones):
             if zone_id not in new["zones"]:
                 del self._zones[zone_id]
+        if going_live:
+            # symulowane stany z trybu testowego nie mogą blokować prawdziwych komend
+            for runtime in self._zones.values():
+                if runtime.ac and runtime.ac["dry"]:
+                    runtime.ac = None
+                runtime.mode, runtime.cur_tmax = None, None
+            self._save_runtime()
         self._subscribe_states()
         if calendar_changed:
             await self._refresh_calendar()
@@ -271,6 +280,17 @@ class HeatingEngine:
             return value, entity_id
         return None, None
 
+    def _presence_ok(self, entities: tuple[str, ...], now: datetime) -> bool:
+        """Czy ktoś z listy jest w domu. Brak danych = zakładamy, że jest (grzejemy)."""
+        known = [state for entity_id in entities
+                 if (state := self.hass.states.get(entity_id)) is not None
+                 and state.state not in BAD_STATES]
+        if not known or any(state.state in ("home", "on") for state in known):
+            self._away_since.pop(entities, None)
+            return True
+        since = self._away_since.setdefault(entities, now)
+        return (now - since).total_seconds() < self.config["control"]["away_delay_min"] * 60
+
     def _lights_on(self, zone: dict[str, Any]) -> bool:
         return any(
             (state := self.hass.states.get(entity_id)) is not None and state.state == "on"
@@ -335,6 +355,8 @@ class HeatingEngine:
             entities.update(zone["light_entities"])
             if zone["ac"]:
                 entities.add(zone["ac"])
+            for block in zone["blocks"]:
+                entities.update(block.get("presence") or [])
         for kid in self.config["rules"]["kids"]["kids"]:
             entities.update(kid["sensors"])
         self._state_unsub = async_track_state_change_event(
@@ -445,6 +467,9 @@ class HeatingEngine:
         """Zwraca (cel, opis powodu)."""
         segments = resolve(self.config, zone_id, now.date() - timedelta(days=1), 3, ctx)
         segment = segment_at(segments, now)
+        paused = False
+        if segment is not None and segment.presence and not self._presence_ok(segment.presence, now):
+            segment, paused = None, True
 
         if runtime.manual and now >= runtime.manual["until"]:
             runtime.manual = None
@@ -483,6 +508,8 @@ class HeatingEngine:
             ext = runtime.light_ext
             return (Target(ext["t_min"], ext["t_max"], SRC_LIGHT, "Światło zapalone", ext["until"]),
                     f"Światło zapalone (najdalej do {ext['until']:%H:%M})")
+        if paused:
+            return None, "Blok wstrzymany: nikogo nie ma w domu"
         return None, "Poza harmonogramem"
 
     async def _tick_zone(self, zone_id: str, zone: dict[str, Any], now: datetime, ctx: Context) -> None:

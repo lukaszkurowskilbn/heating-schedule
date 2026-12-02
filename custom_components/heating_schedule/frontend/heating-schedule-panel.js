@@ -183,9 +183,10 @@ class HeatingSchedulePanel extends HTMLElement {
       }
       const end = Math.min(start + 120, 1440);
       const fmt = (m) => `${String(Math.floor(m / 60) % 24).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
-      this._dialog = { zone, index: null, isNew: true, block: { id: "", days: [day], start: fmt(start), end: fmt(end), t_min: 21.7, t_max: 22.2 } };
+      this._dialog = { zone, index: null, isNew: true, block: { id: "", days: [day], start: fmt(start), end: fmt(end), t_min: 21.7, t_max: 22.2, presence: [] } };
       this._render();
     }
+    else if (act === "bulk") { this._dialog = { bulk: t.dataset.zone }; this._render(); }
     else if (act === "dlg-cancel") {
       if (this._dialog.isNew && this._dialog.index != null) d.zones[this._dialog.zone].blocks.splice(this._dialog.index, 1);
       this._dialog = null; this._error = ""; this._render();
@@ -208,7 +209,15 @@ class HeatingSchedulePanel extends HTMLElement {
 
   _dialogSave() {
     const root = this.shadowRoot.querySelector(".modal");
+    if (this._dialog.bulk) {
+      const lo = Number(root.querySelector("[data-dlg=t_min]").value.replace(",", "."));
+      const hi = Number(root.querySelector("[data-dlg=t_max]").value.replace(",", "."));
+      for (const blk of this._draft.zones[this._dialog.bulk].blocks) { blk.t_min = lo; blk.t_max = hi; }
+      this._save();
+      return;
+    }
     const b = this._dialog.block;
+    b.presence = [...root.querySelectorAll("[data-dlg-presence]")].filter((c) => c.checked).map((c) => c.dataset.dlgPresence);
     b.days = [...root.querySelectorAll("[data-dlg-day]")].filter((c) => c.checked).map((c) => Number(c.dataset.dlgDay));
     b.start = root.querySelector("[data-dlg=start]").value;
     b.end = root.querySelector("[data-dlg=end]").value;
@@ -223,7 +232,7 @@ class HeatingSchedulePanel extends HTMLElement {
   _onChange(e) {
     const t = e.target;
     const d = this._draft;
-    if (t.dataset.dlg || t.dataset.dlgDay !== undefined) return;   // pola okna czytamy przy zapisie
+    if (t.dataset.dlg || t.dataset.dlgDay !== undefined || t.dataset.dlgPresence !== undefined) return;   // pola okna czytamy przy zapisie
     if (t.dataset.add) {
       if (t.value) { getPath(d, t.dataset.add).push(t.value); this._dirty = true; this._render(); }
       return;
@@ -320,15 +329,17 @@ class HeatingSchedulePanel extends HTMLElement {
           const a = Math.max(0, (s.a - day) / 60000), b = Math.min(1440, (s.b - day) / 60000);
           const src = SOURCES[s.source] || SOURCES.base;
           const range = `${fmtT(s.t_min)}–${fmtT(s.t_max)}°`;
-          const title = `${s.label}: ${s.start.slice(11)}–${s.end.slice(11)}, ${range}C`;
+          const need = (s.presence || []).length ? " (tylko gdy ktoś jest w domu)" : "";
+          const title = `${s.label}: ${s.start.slice(11)}–${s.end.slice(11)}, ${range}C${need}`;
           return `<div class="seg ${s.block_id ? "" : "dyn"}" data-act="seg" data-zone="${id}" data-source="${s.source}" ${s.block_id ? `data-block="${esc(s.block_id)}"` : ""}
-            title="${esc(title)}" style="left:${(a / 1440) * 100}%;width:${((b - a) / 1440) * 100}%;background-color:${src.color}">${(b - a) >= 90 ? range : ""}</div>`;
+            title="${esc(title)}" style="left:${(a / 1440) * 100}%;width:${((b - a) / 1440) * 100}%;background-color:${src.color}">${(b - a) >= 90 ? (need ? "⌂ " : "") + range : ""}</div>`;
         }).join("");
         const nowLine = today ? `<div class="now" style="left:${((now.getHours() * 60 + now.getMinutes()) / 1440) * 100}%"></div>` : "";
         return `<div class="dayrow ${today ? "today" : ""}"><div class="lbl">${DAYS[weekday]} ${String(day.getDate()).padStart(2, "0")}.${String(day.getMonth() + 1).padStart(2, "0")}</div>
           <div class="track" data-act="track" data-zone="${id}" data-weekday="${weekday}" title="Kliknij puste miejsce, aby dodać blok">${blocks}${nowLine}</div></div>`;
       }).join("");
-      return `<div class="card"><h2>${esc(z.name)} <button class="b sec" data-act="add" data-zone="${id}">+ blok</button></h2>
+      return `<div class="card"><h2>${esc(z.name)} <button class="b sec" data-act="add" data-zone="${id}">+ blok</button>
+        ${z.blocks.length ? `<button class="b sec" data-act="bulk" data-zone="${id}">Zakres dla wszystkich bloków</button>` : ""}</h2>
         <div class="scroll"><div class="grid"><div class="axis"><div></div><div class="hours">${hours}</div></div>${rows}</div></div></div>`;
     }).join("");
     const legend = Object.entries(SOURCES).filter(([k]) => !["manual", "light"].includes(k))
@@ -467,6 +478,7 @@ class HeatingSchedulePanel extends HTMLElement {
       ${this._in("Klimatyzator: start gdy brakuje (°C)", "control.ac_delta", "num")}
       ${this._in("Klimatyzator: nastawa (°C)", "control.ac_setpoint", "num")}
       ${this._in("Klimatyzator: limit pracy (min)", "control.ac_max_min", "num")}
+      ${this._in("Nieobecność liczona po (min) bez telefonu", "control.away_delay_min", "num")}
     </div></div>`;
   }
 
@@ -479,8 +491,30 @@ class HeatingSchedulePanel extends HTMLElement {
         <div class="actions"><button class="b sec" data-act="dlg-cancel">Zamknij</button>
         ${RULE_OF_SOURCE[dlg.info] ? `<button class="b" data-act="goto-rules">Otwórz reguły</button>` : ""}</div></div></div>`;
     }
+    if (dlg.bulk) {
+      const z = this._draft.zones[dlg.bulk];
+      const f = z.blocks[0] || { t_min: 21, t_max: 22 };
+      return `<div class="modal"><div class="card"><h2>Zakres dla wszystkich bloków: ${esc(z.name)}</h2>
+        <div class="form">
+          <label>Grzej poniżej °C<input type="number" step="0.1" data-dlg="t_min" value="${esc(f.t_min)}"></label>
+          <label>Grzej do °C<input type="number" step="0.1" data-dlg="t_max" value="${esc(f.t_max)}"></label>
+        </div>
+        <p class="hint">Ustawi ten sam zakres we wszystkich ${z.blocks.length} blokach harmonogramu tej strefy. Bloków z reguł (w paski) nie zmienia.</p>
+        ${this._error ? `<p class="err">${esc(this._error)}</p>` : ""}
+        <div class="actions"><button class="b sec" data-act="dlg-cancel">Anuluj</button>
+        <button class="b" data-act="dlg-save" ${this._busy ? "disabled" : ""}>Zapisz</button></div></div></div>`;
+    }
     const b = dlg.block;
     const zone = this._draft.zones[dlg.zone];
+    const chosen = b.presence || [];
+    const who = Object.values(this._hass.states)
+      .filter((s) => /^(person|device_tracker)\./.test(s.entity_id) && (chosen.includes(s.entity_id) || s.state !== "unavailable"))
+      .map((s) => s.entity_id).sort();
+    for (const id of chosen) if (!who.includes(id)) who.unshift(id);
+    const presence = who.map((id) => {
+      const s = this._hass.states[id];
+      return `<label class="chk"><input type="checkbox" data-dlg-presence="${esc(id)}" ${chosen.includes(id) ? "checked" : ""}>${esc(s ? s.attributes.friendly_name || id : id)} <small>(${esc(s ? s.state : "brak")})</small></label>`;
+    }).join("");
     return `<div class="modal"><div class="card"><h2>${dlg.isNew ? "Nowy blok" : "Edycja bloku"}: ${esc(zone.name)}</h2>
       <div class="form">
         <div class="fld wide">Dni<div class="days">${DAYS.map((n, i) => `<label><input type="checkbox" data-dlg-day="${i}" ${b.days.includes(i) ? "checked" : ""}>${n}</label>`).join("")}</div></div>
@@ -490,6 +524,9 @@ class HeatingSchedulePanel extends HTMLElement {
         <label>Grzej do °C<input type="number" step="0.1" data-dlg="t_max" value="${esc(b.t_max)}"></label>
       </div>
       <p class="hint">Koniec 00:00 oznacza północ. Koniec wcześniejszy niż początek = blok przechodzi przez północ.</p>
+      <details ${chosen.length ? "open" : ""}><summary>Tylko gdy ktoś jest w domu ${chosen.length ? `(${chosen.length})` : "(wyłączone)"}</summary>
+        <p class="hint">Zaznacz telefon lub osobę. Blok grzeje tylko, gdy któraś z zaznaczonych encji ma stan „home”. Nic nie zaznaczone = blok działa zawsze.</p>
+        <div style="max-height:180px;overflow:auto;display:grid;gap:4px">${presence}</div></details>
       ${this._error ? `<p class="err">${esc(this._error)}</p>` : ""}
       <div class="actions">
         ${dlg.isNew ? "" : `<button class="b danger" data-act="dlg-delete">Usuń</button>`}

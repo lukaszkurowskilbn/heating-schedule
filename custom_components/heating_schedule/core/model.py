@@ -31,6 +31,8 @@ class Segment:
     label: str
     priority: int
     block_id: str | None = None
+    # blok działa tylko, gdy któraś z tych encji jest "home"/"on" (pusto = zawsze)
+    presence: tuple[str, ...] = ()
 
     @property
     def key(self) -> tuple:
@@ -49,6 +51,7 @@ class Segment:
             "source": self.source,
             "label": self.label,
             "block_id": self.block_id,
+            "presence": list(self.presence),
         }
 
 
@@ -211,6 +214,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ac_delta": 2.0,
         "ac_setpoint": 26,
         "ac_max_min": 60,
+        "away_delay_min": 10,
     },
 }
 
@@ -319,6 +323,7 @@ def normalize_config(raw: Any) -> dict[str, Any]:
                 raise ValueError(f"{bwhere}: początek nie może być 24:00")
             block["start"], block["end"] = fmt_hhmm(start), fmt_hhmm(end)
             _range(block, "t_min", "t_max", bwhere)
+            block["presence"] = _str_list(block.get("presence") or [], f"{bwhere}.presence")
 
     rules = cfg["rules"]
     sh = rules["shifts"]
@@ -365,4 +370,5 @@ def normalize_config(raw: Any) -> dict[str, Any]:
     ctl["ac_delta"] = _num(ctl["ac_delta"], "próg klimatyzatora", 0.5, 10)
     ctl["ac_setpoint"] = _num(ctl["ac_setpoint"], "nastawa klimatyzatora", 18, 32)
     ctl["ac_max_min"] = _num(ctl["ac_max_min"], "limit klimatyzatora", 5, 240)
+    ctl["away_delay_min"] = _num(ctl["away_delay_min"], "zwłoka nieobecności", 0, 120)
     return cfg

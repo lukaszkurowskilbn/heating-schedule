@@ -1,7 +1,7 @@
 {
   "domain": "heating_schedule",
   "name": "Harmonogram ogrzewania",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "documentation": "https://github.com/lukaszkurowskilbn/heating-schedule",
   "issue_tracker": "https://github.com/lukaszkurowskilbn/heating-schedule/issues",
   "codeowners": ["@lukaszkurowskilbn"],
