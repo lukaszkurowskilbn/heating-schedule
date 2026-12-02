@@ -1,6 +1,6 @@
 """Stałe integracji Harmonogram ogrzewania."""
 DOMAIN = "heating_schedule"
-VERSION = "0.1.4"
+VERSION = "0.1.5"
 
 STORAGE_VERSION = 1
 STORAGE_CONFIG = f"{DOMAIN}.config"

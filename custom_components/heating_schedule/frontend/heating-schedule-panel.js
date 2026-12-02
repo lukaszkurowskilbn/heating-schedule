@@ -12,6 +12,17 @@ const SOURCES = {
 };
 const MODES = { heat: "Grzeje", idle: "Trzyma (głowica zamknięta)", self: "Głowica reguluje sama", off: "Wyłączone" };
 const RULE_OF_SOURCE = { presence: "presence", kids: "kids", kids_night: "kids", preheat: "preheat" };
+// pola reguł edytowane z okienka po kliknięciu bloku w paski: [etykieta, klucz, typ]
+const RULE_FIELDS = {
+  presence: { base: "rules.presence", days: "days", note: "Dotyczy wszystkich dni, w których Magda nie jest w pracy ani w drodze.",
+    fields: [["Okno od", "start", "time"], ["Okno do", "end", "time"], ["Grzej poniżej °C", "t_min", "num"], ["Grzej do °C", "t_max", "num"]] },
+  kids: { base: "rules.kids", note: "Dotyczy każdego dnia, poza godzinami lekcji z Vultrona.",
+    fields: [["Komfort od", "comfort_start", "time"], ["Komfort do", "comfort_end", "time"], ["Grzej poniżej °C", "t_min", "num"], ["Grzej do °C", "t_max", "num"]] },
+  kids_night: { base: "rules.kids", note: "Noc to czas poza oknem komfortu chłopców (godziny okna zmienisz, klikając zielony blok).",
+    fields: [["Grzej poniżej °C", "night_min", "num"], ["Grzej do °C", "night_max", "num"]] },
+  preheat: { base: "rules.preheat", note: "Dotyczy wszystkich stref zaznaczonych w tej regule, w dni ze zmianą dzienną lub krótką.",
+    fields: [["Od", "start", "time"], ["Do", "end", "time"], ["Grzej poniżej °C", "t_min", "num"], ["Grzej do °C", "t_max", "num"]] },
+};
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const clone = (o) => JSON.parse(JSON.stringify(o));
@@ -70,7 +81,9 @@ input[type=checkbox]{width:auto}
 .chip button{border:0;background:none;color:inherit;cursor:pointer;font-size:14px;line-height:1}
 .chip.bad{outline:1px solid var(--error-color,#c62828)}
 .days{display:flex;gap:6px;flex-wrap:wrap}.days label{flex-direction:row;align-items:center;gap:3px;font-size:13px}
-.savebar{position:sticky;bottom:0;background:var(--card-background-color,#fff);border-top:1px solid var(--divider-color,#ccc);padding:10px 16px;display:flex;gap:10px;align-items:center;justify-content:flex-end;z-index:4}
+.toolbar{position:sticky;top:56px;z-index:4;background:var(--card-background-color,#fff);border:1px solid var(--divider-color,#ccc);border-radius:10px;padding:8px 12px;margin-bottom:16px;display:flex;gap:10px;align-items:center;justify-content:flex-end;flex-wrap:wrap}
+.toolbar.bottom{position:static}
+.savestate{flex:1;font-size:13px}.savestate.dirty{color:#ef6c00;font-weight:600}.savestate.err{color:var(--error-color,#c62828)}
 .err{color:var(--error-color,#c62828);font-size:13px;flex:1}
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;z-index:10;padding:16px}
 .modal .card{max-width:440px;width:100%;margin:0}
@@ -91,6 +104,9 @@ class HeatingSchedulePanel extends HTMLElement {
     this._busy = false;
     this.shadowRoot.addEventListener("click", (e) => this._onClick(e));
     this.shadowRoot.addEventListener("change", (e) => this._onChange(e));
+    // tekst i liczby zapisujemy do szkicu już w trakcie pisania, nie dopiero po wyjściu z pola
+    this.shadowRoot.addEventListener("input", (e) => { if (e.target.dataset && e.target.dataset.path && e.target.type !== "checkbox") this._onChange(e); });
+    this._savedAt = "";
   }
 
   set hass(hass) {
@@ -133,6 +149,7 @@ class HeatingSchedulePanel extends HTMLElement {
     try {
       const res = await this._hass.callWS({ type: `${DOMAIN}/set_config`, config: this._draft });
       this._dirty = false; this._dialog = null; this._busy = false;
+      this._savedAt = new Date().toLocaleTimeString("pl-PL", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
       this._apply(res);
     } catch (err) {
       this._busy = false;
@@ -168,6 +185,8 @@ class HeatingSchedulePanel extends HTMLElement {
       if (t.dataset.block) {
         const index = d.zones[zone].blocks.findIndex((b) => b.id === t.dataset.block);
         if (index >= 0) this._dialog = { zone, index, block: clone(d.zones[zone].blocks[index]) };
+      } else if (RULE_FIELDS[t.dataset.source]) {
+        this._dialog = { rule: t.dataset.source, title: t.title };
       } else {
         this._dialog = { info: t.dataset.source, title: t.title };
       }
@@ -188,6 +207,7 @@ class HeatingSchedulePanel extends HTMLElement {
     }
     else if (act === "bulk") { this._dialog = { bulk: t.dataset.zone }; this._render(); }
     else if (act === "dlg-cancel") {
+      if (this._dialog.rule) this._draft = this._dirty ? this._draft : clone(this._data.config);
       if (this._dialog.isNew && this._dialog.index != null) d.zones[this._dialog.zone].blocks.splice(this._dialog.index, 1);
       this._dialog = null; this._error = ""; this._render();
     }
@@ -209,6 +229,18 @@ class HeatingSchedulePanel extends HTMLElement {
 
   _dialogSave() {
     const root = this.shadowRoot.querySelector(".modal");
+    if (this._dialog.rule) {
+      const spec = RULE_FIELDS[this._dialog.rule];
+      for (const [, key, type] of spec.fields) {
+        const raw = root.querySelector(`[data-rule-field="${key}"]`).value;
+        if (!raw) { this._error = "Uzupełnij wszystkie pola."; this._render(); return; }
+        setPath(this._draft, `${spec.base}.${key}`, type === "num" ? Number(raw.replace(",", ".")) : raw);
+      }
+      if (spec.days) setPath(this._draft, `${spec.base}.${spec.days}`,
+        [...root.querySelectorAll("[data-rule-day]")].filter((c) => c.checked).map((c) => Number(c.dataset.ruleDay)));
+      this._save();
+      return;
+    }
     if (this._dialog.bulk) {
       const lo = Number(root.querySelector("[data-dlg=t_min]").value.replace(",", "."));
       const hi = Number(root.querySelector("[data-dlg=t_max]").value.replace(",", "."));
@@ -232,7 +264,7 @@ class HeatingSchedulePanel extends HTMLElement {
   _onChange(e) {
     const t = e.target;
     const d = this._draft;
-    if (t.dataset.dlg || t.dataset.dlgDay !== undefined || t.dataset.dlgPresence !== undefined) return;   // pola okna czytamy przy zapisie
+    if (t.dataset.dlg || t.dataset.dlgDay !== undefined || t.dataset.dlgPresence !== undefined || t.dataset.ruleField || t.dataset.ruleDay !== undefined) return;   // pola okna czytamy przy zapisie
     if (t.dataset.add) {
       if (t.value) { getPath(d, t.dataset.add).push(t.value); this._dirty = true; this._render(); }
       return;
@@ -254,7 +286,7 @@ class HeatingSchedulePanel extends HTMLElement {
     let value;
     switch (t.dataset.type) {
       case "bool": value = t.checked; break;
-      case "num": value = Number(String(t.value).replace(",", ".")); if (Number.isNaN(value)) return; break;
+      case "num": if (String(t.value).trim() === "") return; value = Number(String(t.value).replace(",", ".")); if (Number.isNaN(value)) return; break;
       case "csv": value = t.value.split(",").map((s) => s.trim()).filter(Boolean); break;
       case "ent": value = t.value || null; break;
       default: value = t.value;
@@ -273,7 +305,11 @@ class HeatingSchedulePanel extends HTMLElement {
     const st = this._data.status;
     const dry = this._data.config.dry_run;
     const tabs = [["calendar", "Kalendarz"], ["devices", "Urządzenia"], ["rules", "Reguły"]];
-    const body = this._tab === "calendar" ? this._calendar() : this._tab === "devices" ? this._devices() : this._rules();
+    const bar = (cls) => `<div class="toolbar ${cls}"><span class="savestate"></span>
+      <button class="b sec" data-act="discard">Odrzuć zmiany</button>
+      <button class="b" data-act="save" ${this._busy ? "disabled" : ""}>Zapisz</button></div>`;
+    const body = this._tab === "calendar" ? this._calendar()
+      : bar("") + (this._tab === "devices" ? this._devices() : this._rules()) + bar("bottom");
     this.shadowRoot.innerHTML = `<style>${STYLE}</style>
       <header><ha-menu-button></ha-menu-button><h1>Ogrzewanie</h1>
         <button class="badge ${dry ? "dry" : "live"}" data-act="toggle-dry" title="Kliknij, aby przełączyć">${dry ? "TRYB TESTOWY: nie steruje" : "STERUJE GŁOWICAMI"}</button>
@@ -287,12 +323,14 @@ class HeatingSchedulePanel extends HTMLElement {
   }
 
   _renderSaveBar() {
-    const bar = this.shadowRoot.getElementById("savebar");
-    if (!bar) return;
-    const show = this._dirty || (this._error && !this._dialog);
-    bar.innerHTML = show ? `<div class="savebar"><span class="err">${esc(this._dialog ? "" : this._error)}</span>
-      <button class="b sec" data-act="discard" ${this._busy ? "disabled" : ""}>Odrzuć</button>
-      <button class="b" data-act="save" ${this._busy || !this._dirty ? "disabled" : ""}>Zapisz zmiany</button></div>` : "";
+    const error = this._dialog ? "" : this._error;
+    for (const el of this.shadowRoot.querySelectorAll(".savestate")) {
+      el.className = "savestate" + (error ? " err" : this._dirty ? " dirty" : "");
+      el.textContent = error ? `Nie zapisano: ${error}`
+        : this._busy ? "Zapisuję…"
+        : this._dirty ? "Masz niezapisane zmiany. Zaczną działać po kliknięciu Zapisz."
+        : this._savedAt ? `Zapisano o ${this._savedAt}. Konfiguracja działa.` : "Brak zmian.";
+    }
   }
 
   _calendar() {
@@ -484,6 +522,25 @@ class HeatingSchedulePanel extends HTMLElement {
 
   _dialogHtml() {
     const dlg = this._dialog;
+    if (dlg.rule) {
+      const spec = RULE_FIELDS[dlg.rule];
+      const src = SOURCES[dlg.rule] || {};
+      const inputs = spec.fields.map(([label, key, type]) => {
+        const v = getPath(this._draft, `${spec.base}.${key}`);
+        return `<label>${label}<input ${type === "time" ? `type="time" value="${esc(v === "24:00" ? "00:00" : v)}"` : `type="number" step="0.1" value="${esc(v)}"`} data-rule-field="${key}"></label>`;
+      }).join("");
+      const dayList = spec.days ? getPath(this._draft, `${spec.base}.${spec.days}`) : null;
+      const days = dayList ? `<div class="fld wide">Dni<div class="days">${DAYS.map((n, i) =>
+        `<label><input type="checkbox" data-rule-day="${i}" ${dayList.includes(i) ? "checked" : ""}>${n}</label>`).join("")}</div></div>` : "";
+      return `<div class="modal"><div class="card"><h2>Reguła: ${esc(src.name || dlg.rule)}</h2>
+        <p class="hint">${esc(dlg.title)}</p>
+        <div class="form">${days}${inputs}</div>
+        <p class="hint">${esc(spec.note)} Zmiana obowiązuje dla całej reguły, nie tylko dla klikniętego dnia.</p>
+        ${this._error ? `<p class="err">${esc(this._error)}</p>` : ""}
+        <div class="actions"><button class="b sec" data-act="goto-rules">Wszystkie ustawienia reguły</button>
+        <button class="b sec" data-act="dlg-cancel">Anuluj</button>
+        <button class="b" data-act="dlg-save" ${this._busy ? "disabled" : ""}>Zapisz</button></div></div></div>`;
+    }
     if (dlg.info) {
       const src = SOURCES[dlg.info] || {};
       return `<div class="modal"><div class="card"><h2>${esc(src.name || dlg.info)}</h2>
