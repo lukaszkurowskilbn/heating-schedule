@@ -327,6 +327,9 @@ class HeatingEngine:
                     runtime.ac = {
                         "since": datetime.fromisoformat(saved["ac"]["since"]),
                         "dry": bool(saved["ac"].get("dry")),
+                        "quiet": bool(saved["ac"].get("quiet")),
+                        "prev_fan": saved["ac"].get("prev_fan"),
+                        "prev_display": saved["ac"].get("prev_display"),
                     }
             except (KeyError, ValueError, TypeError):
                 _LOGGER.warning("Pomijam uszkodzony stan strefy %s", zone_id)
@@ -339,7 +342,7 @@ class HeatingEngine:
                 item["manual"] = {"kind": runtime.manual["kind"],
                                   "until": runtime.manual["until"].isoformat()}
             if runtime.ac:
-                item["ac"] = {"since": runtime.ac["since"].isoformat(), "dry": runtime.ac["dry"]}
+                item["ac"] = {**runtime.ac, "since": runtime.ac["since"].isoformat()}
             if item:
                 zones[zone_id] = item
         self._rt_store.async_delay_save(lambda: {"zones": zones}, 2)
@@ -596,7 +599,8 @@ class HeatingEngine:
             },
             "trvs": trv_status,
             "ac": None if runtime.ac is None else {
-                "since": runtime.ac["since"].isoformat(timespec="minutes"), "dry": runtime.ac["dry"]},
+                "since": runtime.ac["since"].isoformat(timespec="minutes"), "dry": runtime.ac["dry"],
+                "quiet": bool(runtime.ac.get("quiet"))},
             "manual": None if runtime.manual is None else {
                 "kind": runtime.manual["kind"],
                 "until": runtime.manual["until"].isoformat(timespec="minutes")},
@@ -669,6 +673,8 @@ class HeatingEngine:
         if runtime.ac is not None:
             ac_state = self.hass.states.get(ac_id) if ac_id else None
             elapsed = (now - runtime.ac["since"]).total_seconds()
+            if ac_id and zone["ac_enabled"]:
+                await self._ac_quiet(zone, runtime, now)   # np. dogrzewanie trwa, a wybiła 21:00
             if not ac_id or not zone["ac_enabled"]:
                 await self._ac_stop(zone_id, zone, runtime, "dogrzewanie wyłączone w konfiguracji")
             elif not runtime.ac["dry"] and elapsed > MANUAL_GUARD_SECONDS and (
@@ -712,9 +718,41 @@ class HeatingEngine:
         except (HomeAssistantError, ValueError) as err:
             _LOGGER.warning("Nie udało się włączyć klimatyzatora %s: %s", ac_id, err)
             await self._ac_stop(zone_id, zone, runtime, "błąd włączania")
+            return
+        await self._ac_quiet(zone, runtime, now)
+
+    def _is_quiet_time(self, now: datetime) -> bool:
+        control = self.config["control"]
+        return control["quiet_enabled"] and controller.in_window(
+            now.hour * 60 + now.minute, parse_hhmm(control["quiet_start"]), parse_hhmm(control["quiet_end"]))
+
+    async def _ac_quiet(self, zone: dict[str, Any], runtime: ZoneRuntime, now: datetime) -> None:
+        """W godzinach nocnych: cichy bieg wentylatora i wyłączony wyświetlacz (raz na dogrzewanie)."""
+        boost = runtime.ac
+        if boost is None or boost["dry"] or boost.get("quiet") or not self._is_quiet_time(now):
+            return
+        boost["quiet"] = True
+        ac_id, fan, display = zone["ac"], zone["ac_quiet_fan"], zone["ac_display"]
+        ac_state = self.hass.states.get(ac_id)
+        try:
+            if fan and ac_state is not None and fan in (ac_state.attributes.get("fan_modes") or []):
+                current = ac_state.attributes.get("fan_mode")
+                if current != fan:
+                    boost["prev_fan"] = current
+                    await self.hass.services.async_call(
+                        "climate", "set_fan_mode", {"entity_id": ac_id, "fan_mode": fan}, blocking=True)
+            display_state = self.hass.states.get(display) if display else None
+            if display_state is not None and display_state.state == "on":
+                boost["prev_display"] = "on"
+                await self.hass.services.async_call(
+                    "homeassistant", "turn_off", {"entity_id": display}, blocking=True)
+        except (HomeAssistantError, ValueError) as err:
+            _LOGGER.warning("Tryb cichy klimatyzatora %s nie powiódł się: %s", ac_id, err)
+        self._save_runtime()
 
     async def _ac_stop(self, zone_id: str, zone: dict[str, Any], runtime: ZoneRuntime, reason: str) -> None:
-        was_dry = bool(runtime.ac and runtime.ac["dry"])
+        boost = runtime.ac or {}
+        was_dry = bool(boost.get("dry"))
         runtime.ac = None
         self._save_runtime()
         _LOGGER.info("Strefa %s: koniec dogrzewania klimatyzatorem (%s)", zone_id, reason)
@@ -722,8 +760,18 @@ class HeatingEngine:
         if was_dry or not ac_id:
             return
         try:
+            if boost.get("prev_fan"):   # oddajemy klimatyzator z poprzednim biegiem wentylatora
+                await self.hass.services.async_call(
+                    "climate", "set_fan_mode",
+                    {"entity_id": ac_id, "fan_mode": boost["prev_fan"]}, blocking=True)
+        except (HomeAssistantError, ValueError) as err:
+            _LOGGER.warning("Nie udało się przywrócić wentylatora %s: %s", ac_id, err)
+        try:
             await self.hass.services.async_call(
                 "climate", "set_hvac_mode", {"entity_id": ac_id, "hvac_mode": "off"}, blocking=True)
+            if boost.get("prev_display") == "on" and zone["ac_display"]:
+                await self.hass.services.async_call(
+                    "homeassistant", "turn_on", {"entity_id": zone["ac_display"]}, blocking=True)
         except (HomeAssistantError, ValueError) as err:
             _LOGGER.error("Nie udało się wyłączyć klimatyzatora %s: %s", ac_id, err)
             self._notify(f"ac_off_{zone_id}", f"klimatyzator ({zone['name']})",

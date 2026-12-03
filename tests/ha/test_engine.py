@@ -326,3 +326,61 @@ async def test_going_live_drops_simulated_ac_and_starts_real_one(hass, env):
     assert engine.status()["zones"]["sypialnia"]["ac"]["dry"] is False
     assert sent(env, "set_hvac_mode", "climate.aux_cloud_1cd1d72b3929_ac")[0]["hvac_mode"] == "heat"
     await engine.async_stop()
+
+
+AC_ATTRS = {"temperature": 23, "fan_mode": "low", "fan_modes": ["auto", "low", "silent"]}
+
+
+async def _quiet_env(hass):
+    hass.states.async_set("climate.aux_cloud_1cd1d72b3929_ac", "off", AC_ATTRS)
+    hass.states.async_set("switch.aux_cloud_1cd1d72b3929_scrdisp", "on")
+    hass.states.async_set("sensor.termometr_niebieski_temperatura", "18.0")
+    return {
+        "fan": async_mock_service(hass, "climate", "set_fan_mode"),
+        "off": async_mock_service(hass, "homeassistant", "turn_off"),
+        "on": async_mock_service(hass, "homeassistant", "turn_on"),
+    }
+
+
+async def test_night_boost_is_silent_with_display_off_and_restores(hass, env):
+    calls = await _quiet_env(hass)
+    engine = await start(hass, local(3, 21, 30))             # czw 21:30, blok wieczorny 21-22, brakuje 4°C
+    assert engine.status()["zones"]["sypialnia"]["ac"] == {"since": "2026-12-03T21:30", "dry": False, "quiet": True}
+    assert [c.data for c in calls["fan"]] == [{"entity_id": "climate.aux_cloud_1cd1d72b3929_ac", "fan_mode": "silent"}]
+    assert [c.data["entity_id"] for c in calls["off"]] == ["switch.aux_cloud_1cd1d72b3929_scrdisp"]
+    hass.states.async_set("climate.aux_cloud_1cd1d72b3929_ac", "heat", {**AC_ATTRS, "temperature": 26, "fan_mode": "silent"})
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 21, 50)):
+        hass.states.async_set("sensor.termometr_niebieski_temperatura", "21.2")   # dolna granica osiągnięta
+        await hass.async_block_till_done()
+    assert engine.status()["zones"]["sypialnia"]["ac"] is None
+    assert calls["fan"][-1].data["fan_mode"] == "low"                             # poprzedni bieg wraca
+    assert sent(env, "set_hvac_mode", "climate.aux_cloud_1cd1d72b3929_ac")[-1]["hvac_mode"] == "off"
+    assert [c.data["entity_id"] for c in calls["on"]] == ["switch.aux_cloud_1cd1d72b3929_scrdisp"]
+    await engine.async_stop()
+
+
+async def test_day_boost_keeps_fan_and_display(hass, env):
+    calls = await _quiet_env(hass)
+    engine = await start(hass, local(3, 10))                 # 10:00, poza trybem cichym
+    assert engine.status()["zones"]["sypialnia"]["ac"]["quiet"] is False
+    assert not calls["fan"] and not calls["off"]
+    await engine.async_stop()
+
+
+async def test_boost_running_at_21_switches_to_quiet(hass, env):
+    calls = await _quiet_env(hass)
+    engine = await start(hass, local(3, 20, 30))             # start 20:30, jeszcze głośno
+    assert not calls["fan"]
+    hass.states.async_set("climate.aux_cloud_1cd1d72b3929_ac", "heat", {**AC_ATTRS, "temperature": 26})
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 21, 0)):
+        await engine.async_tick()
+    assert calls["fan"][-1].data["fan_mode"] == "silent" and len(calls["off"]) == 1
+    assert engine.status()["zones"]["sypialnia"]["ac"]["quiet"] is True
+    await engine.async_stop()
+
+
+async def test_quiet_mode_can_be_disabled(hass, env):
+    calls = await _quiet_env(hass)
+    engine = await start(hass, local(3, 21, 30), mutate=lambda c: c["control"].update(quiet_enabled=False))
+    assert engine.status()["zones"]["sypialnia"]["ac"]["quiet"] is False and not calls["fan"]
+    await engine.async_stop()

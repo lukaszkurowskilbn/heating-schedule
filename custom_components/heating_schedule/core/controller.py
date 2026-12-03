@@ -22,6 +22,13 @@ def decide(prev: str | None, temp: float | None, t_min: float, t_max: float) -> 
     return HEAT
 
 
+def in_window(minute_of_day: int, start_min: int, end_min: int) -> bool:
+    """Czy minuta doby mieści się w oknie [start, end); okno może przechodzić przez północ."""
+    if start_min < end_min:
+        return start_min <= minute_of_day < end_min
+    return minute_of_day >= start_min or minute_of_day < end_min
+
+
 def ac_should_start(temp: float | None, t_max: float, delta: float) -> bool:
     return temp is not None and temp <= t_max - delta
 

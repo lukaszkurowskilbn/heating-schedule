@@ -307,3 +307,23 @@ def test_ac_rules():
     assert controller.ac_should_stop(20.0, 21.7, 60, 60) == "limit czasu"
     assert controller.ac_should_stop(None, 21.7, 5, 60)
     assert controller.ac_should_stop(20.0, 21.7, 59, 60) is None
+
+
+def test_in_window_wraps_midnight():
+    w = controller.in_window
+    assert w(21 * 60, 21 * 60, 9 * 60) and w(3 * 60, 21 * 60, 9 * 60) and w(8 * 60 + 59, 21 * 60, 9 * 60)
+    assert not w(9 * 60, 21 * 60, 9 * 60) and not w(20 * 60 + 59, 21 * 60, 9 * 60)
+    assert w(10 * 60, 9 * 60, 21 * 60) and not w(22 * 60, 9 * 60, 21 * 60)
+
+
+def test_old_config_gets_display_for_default_ac_only():
+    cfg = default_config()
+    for zone in cfg["zones"].values():
+        zone.pop("ac_display", None)
+        zone.pop("ac_quiet_fan", None)
+    cfg["zones"]["zielony"]["ac"] = "climate.inny"
+    out = normalize_config(cfg)
+    assert out["zones"]["sypialnia"]["ac_display"] == "switch.aux_cloud_1cd1d72b3929_scrdisp"
+    assert out["zones"]["sypialnia"]["ac_quiet_fan"] == "silent"
+    assert out["zones"]["zielony"]["ac_display"] is None
+    assert out["zones"]["lazienka"]["ac_display"] is None

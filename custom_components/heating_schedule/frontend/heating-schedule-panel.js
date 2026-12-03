@@ -343,7 +343,7 @@ class HeatingSchedulePanel extends HTMLElement {
       return `<div class="card zone"><h2>${esc(z.name)} <span class="pill ${s.mode || "off"}">${MODES[s.mode] || "–"}</span></h2>
         <div class="temp">${s.temp == null ? "–" : fmtT(s.temp) + "°C"} <small>${tg ? `cel ${fmtT(tg.t_min)}–${fmtT(tg.t_max)}°C` : "bez celu"}</small></div>
         <div class="row">${esc(s.reason || "")}</div>
-        ${s.ac ? `<div class="row">❄ Szybkie dogrzewanie klimatyzatorem od ${esc(s.ac.since.slice(11))}${s.ac.dry ? " (symulacja)" : ""}</div>` : ""}
+        ${s.ac ? `<div class="row">❄ Szybkie dogrzewanie klimatyzatorem od ${esc(s.ac.since.slice(11))}${s.ac.dry ? " (symulacja)" : ""}${s.ac.quiet ? " · tryb cichy, wyświetlacz zgaszony" : ""}</div>` : ""}
         ${s.enabled && s.temp == null ? `<div class="warn">Brak odczytu termometru${tg ? ": głowica reguluje sama" : ""}.</div>` : ""}
         ${trvBad.length ? `<div class="warn">Czeka na potwierdzenie: ${esc(trvBad.join(", "))}</div>` : ""}
         <div class="btns">
@@ -451,6 +451,8 @@ class HeatingSchedulePanel extends HTMLElement {
         ${this._many("Termometry sterujące", `${p}.sensors`, isTemp, "Używany jest pierwszy działający z listy; kolejne to zapas.")}
         ${this._one("Klimatyzator do szybkiego dogrzewania", `${p}.ac`, isDom("climate"))}
         ${this._in("Szybkie dogrzewanie klimatyzatorem", `${p}.ac_enabled`, "bool")}
+        ${this._one("Wyświetlacz klimatyzatora (gaszony w trybie cichym)", `${p}.ac_display`, isDom("switch", "light"))}
+        ${this._in("Bieg wentylatora w trybie cichym", `${p}.ac_quiet_fan`)}
         ${this._many("Światła przedłużające grzanie po końcu bloku", `${p}.light_entities`, isDom("switch", "light"))}
         ${this._in("Światło przedłuża najdalej do", `${p}.light_until`, "time")}
         ${this._in("Ręczne grzanie: od °C", `${p}.manual_min`, "num")}
@@ -517,6 +519,9 @@ class HeatingSchedulePanel extends HTMLElement {
       ${this._in("Klimatyzator: nastawa (°C)", "control.ac_setpoint", "num")}
       ${this._in("Klimatyzator: limit pracy (min)", "control.ac_max_min", "num")}
       ${this._in("Nieobecność liczona po (min) bez telefonu", "control.away_delay_min", "num")}
+      ${this._in("Tryb cichy klimatyzatorów w nocy", "control.quiet_enabled", "bool")}
+      ${this._in("Tryb cichy od", "control.quiet_start", "time")}
+      ${this._in("Tryb cichy do", "control.quiet_end", "time")}
     </div></div>`;
   }
 

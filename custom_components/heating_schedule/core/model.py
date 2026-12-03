@@ -84,6 +84,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "sensors": ["sensor.termometr_niebieski_temperatura"],
             "ac": "climate.aux_cloud_1cd1d72b3929_ac",
             "ac_enabled": True,
+            "ac_display": "switch.aux_cloud_1cd1d72b3929_scrdisp",
             "manual_min": 21.0,
             "manual_max": 22.0,
             "light_entities": [],
@@ -145,6 +146,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "sensors": ["sensor.salon_express_temperatura"],  # termometr "salon express" wisi u chłopców
             "ac": "climate.aux_cloud_1cd1d72b6079_ac",
             "ac_enabled": True,
+            "ac_display": "switch.aux_cloud_1cd1d72b6079_scrdisp",
             "manual_min": 21.0,
             "manual_max": 21.5,
             "light_entities": [],
@@ -215,6 +217,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ac_setpoint": 26,
         "ac_max_min": 60,
         "away_delay_min": 10,
+        "quiet_enabled": True,
+        "quiet_start": "21:00",
+        "quiet_end": "09:00",
     },
 }
 
@@ -282,13 +287,18 @@ def normalize_config(raw: Any) -> dict[str, Any]:
     zone_tpl = {
         "enabled": True, "ac": None, "ac_enabled": False, "manual_min": 21.0,
         "manual_max": 22.0, "light_entities": [], "light_until": "02:00",
-        "blocks": [], "sensors": [],
+        "blocks": [], "sensors": [], "ac_quiet_fan": "silent",
     }
     seen_ids: set[str] = set()
     for zid, zone in zones.items():
         where = f"strefa {zid}"
         if not isinstance(zone, dict):
             raise ValueError(f"{where}: zły format")
+        if "ac_display" not in zone:
+            # konfiguracja sprzed v0.1.6: dobierz wyświetlacz, jeśli klimatyzator jest ten sam co domyślny
+            default_zone = DEFAULT_CONFIG["zones"].get(zid, {})
+            same_ac = zone.get("ac") and zone.get("ac") == default_zone.get("ac")
+            zone["ac_display"] = default_zone.get("ac_display") if same_ac else None
         _merge_defaults(zone, zone_tpl)
         zone["name"] = str(zone.get("name") or zid)
         zone["enabled"] = bool(zone["enabled"])
@@ -300,6 +310,10 @@ def normalize_config(raw: Any) -> dict[str, Any]:
         zone["light_entities"] = _str_list(zone["light_entities"], f"{where}.light_entities")
         if zone["ac"] is not None and not isinstance(zone["ac"], str):
             raise ValueError(f"{where}.ac: wymagane entity_id albo null")
+        if zone["ac_display"] is not None and not isinstance(zone["ac_display"], str):
+            raise ValueError(f"{where}.ac_display: wymagane entity_id albo null")
+        zone["ac_display"] = zone["ac_display"] or None
+        zone["ac_quiet_fan"] = str(zone.get("ac_quiet_fan") or "").strip()
         parse_hhmm(zone["light_until"])
         _range(zone, "manual_min", "manual_max", where)
         if not isinstance(zone["blocks"], list):
@@ -371,4 +385,7 @@ def normalize_config(raw: Any) -> dict[str, Any]:
     ctl["ac_setpoint"] = _num(ctl["ac_setpoint"], "nastawa klimatyzatora", 18, 32)
     ctl["ac_max_min"] = _num(ctl["ac_max_min"], "limit klimatyzatora", 5, 240)
     ctl["away_delay_min"] = _num(ctl["away_delay_min"], "zwłoka nieobecności", 0, 120)
+    ctl["quiet_enabled"] = bool(ctl["quiet_enabled"])
+    if parse_hhmm(ctl["quiet_start"]) == parse_hhmm(ctl["quiet_end"]):
+        raise ValueError("tryb cichy: początek i koniec są takie same")
     return cfg
