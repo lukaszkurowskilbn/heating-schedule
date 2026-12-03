@@ -32,7 +32,16 @@ from .const import (
     TIMELINE_DAYS,
 )
 from .core import controller
-from .core.model import SRC_LIGHT, SRC_MANUAL, default_config, fmt_hhmm, normalize_config, parse_hhmm
+from .core.model import (
+    METHOD_AC,
+    METHOD_BOTH,
+    SRC_LIGHT,
+    SRC_MANUAL,
+    default_config,
+    fmt_hhmm,
+    normalize_config,
+    parse_hhmm,
+)
 from .core.resolver import Context, next_boundary, resolve, segment_at
 from .core.shifts import Shift, parse_shifts
 
@@ -62,6 +71,7 @@ class ZoneRuntime:
     light_ext: dict[str, Any] | None = None
     manual: dict[str, Any] | None = None   # {"kind": "heat"|"off", "until": datetime}
     ac: dict[str, Any] | None = None       # {"since": datetime, "dry": bool}
+    night: dict[str, Any] | None = None    # tryb cichy przy grzaniu klimatyzatorem: co przywrócić rano
     desired: dict[str, Desired] = field(default_factory=dict)
     cmd_time: dict[str, datetime] = field(default_factory=dict)
     retries: dict[str, int] = field(default_factory=dict)
@@ -91,6 +101,18 @@ def trv_matches(state: State | None, desired: Desired) -> bool:
         return False
     presets = state.attributes.get("preset_modes") or []
     return "manual" not in presets or state.attributes.get("preset_mode") == "manual"
+
+
+AC_FOREIGN_MODES = ("cool", "dry", "fan_only", "auto", "heat_cool")
+
+
+def ac_matches(state: State | None, desired: Desired) -> bool:
+    """Czy klimatyzator jest w stanie, który mu zadaliśmy (grzanie z nastawą albo off)."""
+    if state is None or state.state in BAD_STATES:
+        return False
+    if desired[0] == "off":
+        return state.state == "off"
+    return state.state == "heat" and _setpoint(state) == float(desired[1])
 
 
 class HeatingEngine:
@@ -331,6 +353,8 @@ class HeatingEngine:
                         "prev_fan": saved["ac"].get("prev_fan"),
                         "prev_display": saved["ac"].get("prev_display"),
                     }
+                if isinstance(saved.get("night"), dict):
+                    runtime.night = saved["night"]
             except (KeyError, ValueError, TypeError):
                 _LOGGER.warning("Pomijam uszkodzony stan strefy %s", zone_id)
 
@@ -343,6 +367,8 @@ class HeatingEngine:
                                   "until": runtime.manual["until"].isoformat()}
             if runtime.ac:
                 item["ac"] = {**runtime.ac, "since": runtime.ac["since"].isoformat()}
+            if runtime.night is not None:
+                item["night"] = runtime.night
             if item:
                 zones[zone_id] = item
         self._rt_store.async_delay_save(lambda: {"zones": zones}, 2)
@@ -380,11 +406,14 @@ class HeatingEngine:
             return
         now = self._now()
         for zone_id, zone in self.config["zones"].items():
-            if entity_id not in zone["trvs"] or not zone["enabled"]:
+            is_ac = entity_id == zone["ac"] and zone["method"] in (METHOD_AC, METHOD_BOTH)
+            if (entity_id not in zone["trvs"] and not is_ac) or not zone["enabled"]:
                 continue
+            if is_ac and new.state not in ("heat", "off"):
+                return  # chłodzenie, osuszanie itp. to nie jest sterowanie ogrzewaniem
             runtime = self._runtime(zone_id)
             desired = runtime.desired.get(entity_id)
-            if desired is None or trv_matches(new, desired):
+            if desired is None or (ac_matches if is_ac else trv_matches)(new, desired):
                 return
             sent = runtime.cmd_time.get(entity_id)
             if sent and (now - sent).total_seconds() < MANUAL_GUARD_SECONDS:
@@ -572,9 +601,14 @@ class HeatingEngine:
         elif temp is not None:
             self._clear_notify(f"sensor_{zone_id}")
 
+        method, ac_id = zone["method"], zone["ac"]
+        ac_primary = method in (METHOD_AC, METHOD_BOTH) and bool(ac_id)
+
         # --- głowice ---
-        if new_mode == controller.HEAT:
-            desired: Desired = ("heat", float(control["boost_temp"]))
+        if method == METHOD_AC and ac_id:
+            desired: Desired = ("off",)      # grzeje sam klimatyzator, zawory zamknięte
+        elif new_mode == controller.HEAT:
+            desired = ("heat", float(control["boost_temp"]))
         elif new_mode == controller.SELF:
             desired = ("heat", float(round(target.t_max)))
         else:
@@ -584,7 +618,19 @@ class HeatingEngine:
             trv_status[entity_id] = await self._apply_trv(runtime, entity_id, desired, now, dry)
 
         # --- klimatyzator ---
-        await self._tick_ac(zone_id, zone, runtime, target, temp, block_start, now, dry)
+        if ac_primary:
+            if runtime.ac is not None:       # pozostałość po trybie "szybkie dogrzewanie"
+                runtime.ac = None
+                self._save_runtime()
+            trv_status[ac_id] = await self._apply_ac_primary(zone, runtime, new_mode, target, now, dry)
+        else:
+            released = runtime.desired.pop(ac_id, None) if ac_id else None
+            if released is not None:         # zmieniono sposób grzania: oddajemy klimatyzator wyłączony
+                runtime.cmd_time.pop(ac_id, None)
+                runtime.retries.pop(ac_id, None)
+                if released[0] == "heat" and not dry:
+                    await self._send_ac(ac_id, self.hass.states.get(ac_id), ("off",))
+            await self._tick_ac(zone_id, zone, runtime, target, temp, block_start, now, dry)
 
         runtime.status = {
             "enabled": True,
@@ -607,7 +653,7 @@ class HeatingEngine:
         }
 
     async def _apply_trv(self, runtime: ZoneRuntime, entity_id: str, desired: Desired,
-                         now: datetime, dry: bool) -> dict[str, Any]:
+                         now: datetime, dry: bool, is_ac: bool = False) -> dict[str, Any]:
         state = self.hass.states.get(entity_id)
         info: dict[str, Any] = {
             "state": state.state if state else None,
@@ -619,7 +665,7 @@ class HeatingEngine:
             runtime.desired[entity_id] = desired
             runtime.retries[entity_id] = 0
             runtime.cmd_time.pop(entity_id, None)
-        if trv_matches(state, desired):
+        if (ac_matches if is_ac else trv_matches)(state, desired):
             runtime.retries[entity_id] = 0
             self._clear_notify(f"trv_{entity_id}")
             info["ok"] = True
@@ -637,13 +683,81 @@ class HeatingEngine:
         runtime.cmd_time[entity_id] = now
         runtime.retries[entity_id] = retries + 1
         if retries + 1 > max_retries:
-            self._notify(f"trv_{entity_id}", "głowica nie reaguje",
+            self._notify(f"trv_{entity_id}", "klimatyzator nie reaguje" if is_ac else "głowica nie reaguje",
                          f"`{entity_id}` nie przyjęła nastawy {desired} po {max_retries} próbach. "
                          "Ponawiam co 10 minut.")
         if state is None or state.state in BAD_STATES:
             return info
-        await self._send_trv(entity_id, state, desired)
+        await (self._send_ac if is_ac else self._send_trv)(entity_id, state, desired)
         return info
+
+    async def _send_ac(self, entity_id: str, state: State | None, desired: Desired) -> None:
+        calls: list[tuple[str, dict[str, Any]]] = []
+        if desired[0] == "off":
+            calls.append(("set_hvac_mode", {"hvac_mode": "off"}))
+        else:
+            if state is None or state.state != "heat":
+                calls.append(("set_hvac_mode", {"hvac_mode": "heat"}))
+            calls.append(("set_temperature", {"temperature": desired[1]}))
+        for service, data in calls:
+            try:
+                await self.hass.services.async_call(
+                    "climate", service, {"entity_id": entity_id, **data}, blocking=True)
+            except (HomeAssistantError, ValueError) as err:
+                _LOGGER.warning("climate.%s na %s nie powiodło się: %s", service, entity_id, err)
+                return
+
+    async def _apply_ac_primary(self, zone: dict[str, Any], runtime: ZoneRuntime, mode: str,
+                                target: Target | None, now: datetime, dry: bool) -> dict[str, Any]:
+        """Klimatyzator jako źródło ciepła: ta sama histereza co głowice, po termometrze pokojowym."""
+        ac_id = zone["ac"]
+        state = self.hass.states.get(ac_id)
+        if state is not None and state.state in AC_FOREIGN_MODES:
+            runtime.desired.pop(ac_id, None)   # ktoś chłodzi/osusza: nie ruszamy
+            return {"state": state.state, "setpoint": _setpoint(state), "desired": None,
+                    "ok": True, "foreign": True}
+        if mode == controller.HEAT:
+            desired: Desired = ("heat", float(self.config["control"]["ac_setpoint"]))
+        elif mode == controller.SELF:
+            desired = ("heat", float(round(target.t_max)))
+        else:
+            desired = ("off",)
+        info = await self._apply_trv(runtime, ac_id, desired, now, dry, is_ac=True)
+        if not dry:
+            await self._ac_night(zone, runtime, now, heating=desired[0] == "heat")
+        return info
+
+    async def _ac_night(self, zone: dict[str, Any], runtime: ZoneRuntime, now: datetime, heating: bool) -> None:
+        """Tryb cichy dla grzania klimatyzatorem: cichy bieg + zgaszony wyświetlacz do rana."""
+        ac_id, display = zone["ac"], zone["ac_display"]
+        state = self.hass.states.get(ac_id)
+        quiet = self._is_quiet_time(now)
+        try:
+            if quiet and heating and runtime.night is None and state is not None and state.state not in BAD_STATES:
+                night: dict[str, Any] = {}
+                fan = zone["ac_quiet_fan"]
+                if fan and fan in (state.attributes.get("fan_modes") or []) and state.attributes.get("fan_mode") != fan:
+                    night["prev_fan"] = state.attributes.get("fan_mode")
+                    await self.hass.services.async_call(
+                        "climate", "set_fan_mode", {"entity_id": ac_id, "fan_mode": fan}, blocking=True)
+                display_state = self.hass.states.get(display) if display else None
+                if display_state is not None and display_state.state == "on":
+                    night["prev_display"] = "on"
+                    await self.hass.services.async_call(
+                        "homeassistant", "turn_off", {"entity_id": display}, blocking=True)
+                runtime.night = night
+                self._save_runtime()
+            elif not quiet and runtime.night is not None:
+                night, runtime.night = runtime.night, None
+                self._save_runtime()
+                if night.get("prev_fan") and state is not None and state.state == "heat":
+                    await self.hass.services.async_call(
+                        "climate", "set_fan_mode", {"entity_id": ac_id, "fan_mode": night["prev_fan"]}, blocking=True)
+                if night.get("prev_display") == "on" and display:
+                    await self.hass.services.async_call(
+                        "homeassistant", "turn_on", {"entity_id": display}, blocking=True)
+        except (HomeAssistantError, ValueError) as err:
+            _LOGGER.warning("Tryb cichy klimatyzatora %s nie powiódł się: %s", ac_id, err)
 
     async def _send_trv(self, entity_id: str, state: State, desired: Desired) -> None:
         calls: list[tuple[str, dict[str, Any]]] = []

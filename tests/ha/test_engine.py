@@ -384,3 +384,88 @@ async def test_quiet_mode_can_be_disabled(hass, env):
     engine = await start(hass, local(3, 21, 30), mutate=lambda c: c["control"].update(quiet_enabled=False))
     assert engine.status()["zones"]["sypialnia"]["ac"]["quiet"] is False and not calls["fan"]
     await engine.async_stop()
+
+
+def _method(zone, value):
+    return lambda cfg: cfg["zones"][zone].update(method=value)
+
+
+SYP_AC = "climate.aux_cloud_1cd1d72b3929_ac"
+
+
+async def test_method_ac_heats_with_ac_only_and_stops_at_max(hass, env):
+    engine = await start(hass, local(3, 10), mutate=_method("sypialnia", "ac"))     # 20.0°C, blok 21.7-22.2
+    assert sent(env, "set_hvac_mode", SYP_AC)[0]["hvac_mode"] == "heat"
+    assert sent(env, "set_temperature", SYP_AC)[0]["temperature"] == 26.0
+    assert not sent(env, "set_temperature", "climate.niebieski")                   # głowica zostaje zamknięta
+    assert engine.status()["zones"]["sypialnia"]["ac"] is None                     # to nie "szybkie dogrzewanie"
+    hass.states.async_set(SYP_AC, "heat", {"temperature": 26.0})
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 10, 30)):
+        hass.states.async_set("sensor.termometr_niebieski_temperatura", "22.3")
+        await hass.async_block_till_done()
+    assert engine.status()["zones"]["sypialnia"]["mode"] == "idle"
+    assert sent(env, "set_hvac_mode", SYP_AC)[-1]["hvac_mode"] == "off"
+    await engine.async_stop()
+
+
+async def test_method_both_runs_trv_and_ac_together(hass, env):
+    engine = await start(hass, local(3, 10), mutate=_method("sypialnia", "both"))
+    assert sent(env, "set_temperature", "climate.niebieski")[0]["temperature"] == 35.0
+    assert sent(env, "set_temperature", SYP_AC)[0]["temperature"] == 26.0
+    trvs = engine.status()["zones"]["sypialnia"]["trvs"]
+    assert set(trvs) == {"climate.niebieski", SYP_AC}
+    await engine.async_stop()
+
+
+async def test_method_trv_never_touches_ac(hass, env):
+    engine = await start(hass, local(3, 10), mutate=_method("sypialnia", "trv"))
+    assert not sent(env, "set_hvac_mode", SYP_AC) and engine.status()["zones"]["sypialnia"]["ac"] is None
+    await engine.async_stop()
+
+
+async def test_method_ac_leaves_cooling_alone(hass, env):
+    hass.states.async_set(SYP_AC, "cool", {"temperature": 22})
+    engine = await start(hass, local(3, 10), mutate=_method("sypialnia", "ac"))
+    assert not sent(env, "set_hvac_mode", SYP_AC)
+    assert engine.status()["zones"]["sypialnia"]["trvs"][SYP_AC]["foreign"] is True
+    await engine.async_stop()
+
+
+async def test_switching_method_from_ac_to_trv_turns_ac_off(hass, env):
+    engine = await start(hass, local(3, 10), mutate=_method("sypialnia", "ac"))
+    hass.states.async_set(SYP_AC, "heat", {"temperature": 26.0})
+    cfg = engine.config
+    cfg["zones"]["sypialnia"]["method"] = "trv"
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 10, 10)):
+        await engine.async_set_config(cfg)
+    assert sent(env, "set_hvac_mode", SYP_AC)[-1]["hvac_mode"] == "off"
+    assert sent(env, "set_temperature", "climate.niebieski")[-1]["temperature"] == 35.0
+    await engine.async_stop()
+
+
+async def test_method_ac_manual_off_on_ac_pauses_zone(hass, env):
+    engine = await start(hass, local(3, 10), mutate=_method("sypialnia", "ac"))
+    hass.states.async_set(SYP_AC, "heat", {"temperature": 26.0})
+    await hass.async_block_till_done()
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 10, 30)):
+        hass.states.async_set(SYP_AC, "off", {"temperature": 26.0})                # ktoś zgasił pilotem
+        await hass.async_block_till_done()
+        zone = engine.status()["zones"]["sypialnia"]
+    assert zone["manual"] == {"kind": "off", "until": "2026-12-03T14:30"} and zone["mode"] == "off"   # limit 4 h
+    await engine.async_stop()
+
+
+async def test_method_ac_night_is_silent_and_restored_in_the_morning(hass, env):
+    calls = await _quiet_env(hass)
+    engine = await start(hass, local(3, 21, 30), mutate=_method("sypialnia", "ac"))
+    assert [c.data["fan_mode"] for c in calls["fan"]] == ["silent"]
+    assert [c.data["entity_id"] for c in calls["off"]] == ["switch.aux_cloud_1cd1d72b3929_scrdisp"]
+    hass.states.async_set(SYP_AC, "heat", {**AC_ATTRS, "temperature": 26.0, "fan_mode": "silent"})
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(3, 22, 0)):
+        await engine.async_tick()
+    assert len(calls["fan"]) == 1 and len(calls["off"]) == 1                        # raz na noc, bez powtarzania
+    with patch("custom_components.heating_schedule.engine.dt_util.now", return_value=local(4, 9, 0)):
+        await engine.async_tick()                                                    # pt 9:00, blok dzienny, koniec ciszy
+    assert calls["fan"][-1].data["fan_mode"] == "low"
+    assert [c.data["entity_id"] for c in calls["on"]] == ["switch.aux_cloud_1cd1d72b3929_scrdisp"]
+    await engine.async_stop()

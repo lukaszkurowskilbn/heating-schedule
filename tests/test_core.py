@@ -327,3 +327,18 @@ def test_old_config_gets_display_for_default_ac_only():
     assert out["zones"]["sypialnia"]["ac_quiet_fan"] == "silent"
     assert out["zones"]["zielony"]["ac_display"] is None
     assert out["zones"]["lazienka"]["ac_display"] is None
+
+
+def test_method_migration_and_validation():
+    cfg = default_config()
+    for zone in cfg["zones"].values():
+        zone.pop("method", None)
+    out = normalize_config(cfg)
+    assert {z: out["zones"][z]["method"] for z in out["zones"]} == {
+        "sypialnia": "boost", "salon_kuchnia": "boost", "lazienka": "trv", "zielony": "boost"}
+    assert out["zones"]["sypialnia"]["ac_enabled"] is True and out["zones"]["lazienka"]["ac_enabled"] is False
+    out["zones"]["sypialnia"]["method"] = "ac"
+    assert normalize_config(out)["zones"]["sypialnia"]["ac_enabled"] is False
+    out["zones"]["lazienka"]["method"] = "ac"
+    with pytest.raises(ValueError, match="wymaga klimatyzatora"):
+        normalize_config(out)

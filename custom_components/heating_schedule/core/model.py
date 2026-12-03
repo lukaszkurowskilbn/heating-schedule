@@ -73,6 +73,13 @@ def fmt_hhmm(minutes: int) -> str:
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
+# sposób grzania strefy
+METHOD_TRV = "trv"       # tylko głowice
+METHOD_AC = "ac"         # tylko klimatyzator
+METHOD_BOTH = "both"     # głowice i klimatyzator razem, przez cały czas grzania
+METHOD_BOOST = "boost"   # głowice + klimatyzator tylko na rozruch (szybkie dogrzewanie)
+METHODS = (METHOD_TRV, METHOD_AC, METHOD_BOTH, METHOD_BOOST)
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "version": 1,
     "dry_run": True,
@@ -294,6 +301,9 @@ def normalize_config(raw: Any) -> dict[str, Any]:
         where = f"strefa {zid}"
         if not isinstance(zone, dict):
             raise ValueError(f"{where}: zły format")
+        if zone.get("method") not in METHODS:
+            # konfiguracja sprzed v0.2.0: zachowaj dotychczasowe zachowanie
+            zone["method"] = METHOD_BOOST if zone.get("ac") and zone.get("ac_enabled") else METHOD_TRV
         if "ac_display" not in zone:
             # konfiguracja sprzed v0.1.6: dobierz wyświetlacz, jeśli klimatyzator jest ten sam co domyślny
             default_zone = DEFAULT_CONFIG["zones"].get(zid, {})
@@ -312,6 +322,9 @@ def normalize_config(raw: Any) -> dict[str, Any]:
             raise ValueError(f"{where}.ac: wymagane entity_id albo null")
         if zone["ac_display"] is not None and not isinstance(zone["ac_display"], str):
             raise ValueError(f"{where}.ac_display: wymagane entity_id albo null")
+        if zone["method"] != METHOD_TRV and not zone["ac"]:
+            raise ValueError(f"{where}: wybrany sposób grzania wymaga klimatyzatora, a żaden nie jest przypisany")
+        zone["ac_enabled"] = zone["method"] == METHOD_BOOST   # pole pochodne, używane przez szybkie dogrzewanie
         zone["ac_display"] = zone["ac_display"] or None
         zone["ac_quiet_fan"] = str(zone.get("ac_quiet_fan") or "").strip()
         parse_hhmm(zone["light_until"])

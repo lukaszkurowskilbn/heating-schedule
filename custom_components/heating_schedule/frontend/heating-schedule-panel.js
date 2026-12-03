@@ -340,9 +340,12 @@ class HeatingSchedulePanel extends HTMLElement {
       const s = status.zones[id] || {};
       const tg = s.target;
       const trvBad = Object.entries(s.trvs || {}).filter(([, v]) => !v.ok && !v.dry).map(([k]) => k);
+      const METHOD_NAMES = { trv: "głowice", ac: "klimatyzator", both: "głowice + klimatyzator", boost: "głowice, klimatyzator na rozruch" };
+      const foreign = Object.values(s.trvs || {}).some((v) => v.foreign);
       return `<div class="card zone"><h2>${esc(z.name)} <span class="pill ${s.mode || "off"}">${MODES[s.mode] || "–"}</span></h2>
         <div class="temp">${s.temp == null ? "–" : fmtT(s.temp) + "°C"} <small>${tg ? `cel ${fmtT(tg.t_min)}–${fmtT(tg.t_max)}°C` : "bez celu"}</small></div>
         <div class="row">${esc(s.reason || "")}</div>
+        <div class="row" style="opacity:.7">Grzeje: ${esc(METHOD_NAMES[z.method] || z.method)}${foreign ? " · klimatyzator w innym trybie (chłodzenie/osuszanie), nie ruszam go" : ""}</div>
         ${s.ac ? `<div class="row">❄ Szybkie dogrzewanie klimatyzatorem od ${esc(s.ac.since.slice(11))}${s.ac.dry ? " (symulacja)" : ""}${s.ac.quiet ? " · tryb cichy, wyświetlacz zgaszony" : ""}</div>` : ""}
         ${s.enabled && s.temp == null ? `<div class="warn">Brak odczytu termometru${tg ? ": głowica reguluje sama" : ""}.</div>` : ""}
         ${trvBad.length ? `<div class="warn">Czeka na potwierdzenie: ${esc(trvBad.join(", "))}</div>` : ""}
@@ -450,7 +453,11 @@ class HeatingSchedulePanel extends HTMLElement {
         ${this._many("Głowice (wszystkie dostają tę samą komendę)", `${p}.trvs`, isDom("climate"))}
         ${this._many("Termometry sterujące", `${p}.sensors`, isTemp, "Używany jest pierwszy działający z listy; kolejne to zapas.")}
         ${this._one("Klimatyzator do szybkiego dogrzewania", `${p}.ac`, isDom("climate"))}
-        ${this._in("Szybkie dogrzewanie klimatyzatorem", `${p}.ac_enabled`, "bool")}
+        <label>Sposób grzania<select data-path="${p}.method">${[
+          ["trv", "Głowice (grzejniki)"], ["ac", "Klimatyzator"], ["both", "Głowice + klimatyzator razem"],
+          ["boost", "Głowice + klimatyzator tylko na rozruch"]].map(([v, n]) =>
+          `<option value="${v}" ${this._draft.zones[id].method === v ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+        <p class="hint wide">Klimatyzator: grzeje tylko on, głowice zamknięte. Razem: oba źródła pracują przez cały czas grzania. Na rozruch: klimatyzator pomaga tylko na starcie bloku, gdy brakuje co najmniej 2°C (jak dotąd). Opcje z klimatyzatorem wymagają jego przypisania poniżej.</p>
         ${this._one("Wyświetlacz klimatyzatora (gaszony w trybie cichym)", `${p}.ac_display`, isDom("switch", "light"))}
         ${this._in("Bieg wentylatora w trybie cichym", `${p}.ac_quiet_fan`)}
         ${this._many("Światła przedłużające grzanie po końcu bloku", `${p}.light_entities`, isDom("switch", "light"))}
